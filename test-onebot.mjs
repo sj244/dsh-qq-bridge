@@ -7,7 +7,7 @@
 // 运行：node test-onebot.mjs
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -182,11 +182,8 @@ function createFakeCtx() {
   const ctx = {
     logger: { info() {}, warn: (m) => state.warnings.push(String(m)) },
     settings: {
-      register: (_ns, _schema, opts) => {
-        state.resolvedSettings = { ...(opts?.base ?? {}) }
-        return {}
-      },
-      get: () => state.resolvedSettings,
+      // 0.2.x：settings 服务只用于给 entry 注册「自动生成配置页」的策略。
+      configure: () => () => {},
     },
     agents: {
       get: () => undefined,
@@ -228,7 +225,7 @@ const { ctx, state } = createFakeCtx()
 const statePath = join(tmpdir(), 'qq-bridge-m2-test.json')
 if (existsSync(statePath)) rmSync(statePath)
 
-apply(ctx, {
+const configBase = {
   targetSessionId: 'session-target',
   agentPreset: '',
   statePath,
@@ -244,7 +241,17 @@ apply(ctx, {
   wakeProbability: 0, // 非昵称一律走 record，便于断言
   whitelist: ['1001'],
   groupWhitelist: ['2001'],
+}
+
+// 0.2.x 只有一个设置来源 = 传给 apply 的 config。
+// 用例里仍用 `state.resolvedSettings.xxx = …` 改个别键，靠这个 Proxy 生效。
+const config = new Proxy(configBase, {
+  get: (target, key) =>
+    key in state.resolvedSettings && state.resolvedSettings[key] !== undefined
+      ? state.resolvedSettings[key]
+      : target[key],
 })
+apply(ctx, config)
 
 const tool = (n) => state.registered.find((t) => t.name === n)
 const transportTool = tool('qq_bridge_transport')
@@ -515,7 +522,73 @@ check(
   check('只 @ 一下（无文字）也会唤醒', state.followups.length > beforeN, `followups ${beforeN} -> ${state.followups.length}`)
 }
 
-// 10) 卸载：传输必须干净停掉
+// 10) qq_bridge_send_file：把本机文件发到 QQ（真发到 mock 服务器，断言 OneBot 动作与台账）
+{
+  const sendFile = tool('qq_bridge_send_file')
+  check('qq_bridge_send_file 已注册', !!sendFile)
+
+  const dir = mkdtempSync(join(tmpdir(), 'qq-bridge-file-'))
+  const body = 'hello file'
+  const filePath = join(dir, '报告 日志.txt')
+  writeFileSync(filePath, body, 'utf8')
+
+  // ① 正常发送：走 upload_private_file，落到最后一次入站发送者（1001）
+  mock.actions.length = 0
+  asQQTurn()
+  const ok = JSON.parse(await sendFile.execute({ path: filePath, userId: '1001' }))
+  await waitFor(() => mock.actions.some((a) => a.action === 'upload_private_file'))
+  const upload = mock.actions.find((a) => a.action === 'upload_private_file')
+  check('发文件：返回 sent=1、dropped=false', ok.sent === 1 && ok.dropped === false, JSON.stringify(ok))
+  check('发文件：走 upload_private_file', !!upload, JSON.stringify(mock.actions.map((a) => a.action)))
+  check('发文件：目标是显式指定的私聊对象', String(upload?.params?.user_id) === '1001', JSON.stringify(upload?.params?.user_id))
+  check('发文件：file 传的是绝对路径', upload?.params?.file === filePath, String(upload?.params?.file))
+  check('发文件：name 默认用文件名', upload?.params?.name === '报告 日志.txt', String(upload?.params?.name))
+  check('发文件：结果里带字节数', ok.size === Buffer.byteLength(body), String(ok.size))
+
+  const statusAfterFile = JSON.parse(await statusTool.execute({}))
+  check(
+    '发文件：记进 outbox（via tool，文本标明是文件）',
+    statusAfterFile.recentOutbox.some((o) => String(o.text).includes('[文件]') && o.via === 'tool'),
+    JSON.stringify(statusAfterFile.recentOutbox.at(-1)),
+  )
+
+  // ② 自定义显示名
+  mock.actions.length = 0
+  asQQTurn()
+  await sendFile.execute({ path: filePath, name: '给别人看的名字.txt', userId: '1001' })
+  await waitFor(() => mock.actions.some((a) => a.action === 'upload_private_file'))
+  check(
+    '发文件：name 可覆盖',
+    mock.actions.find((a) => a.action === 'upload_private_file')?.params?.name === '给别人看的名字.txt',
+    String(mock.actions.find((a) => a.action === 'upload_private_file')?.params?.name),
+  )
+
+  // ③ 文件不存在：不发任何动作，返回 dropped/not-found，并进丢弃台账
+  mock.actions.length = 0
+  asQQTurn()
+  const bad = JSON.parse(await sendFile.execute({ path: join(dir, 'nope.txt') }))
+  check('发文件：文件不存在 → dropped/not-found', bad.dropped === true && bad.reason === 'not-found', JSON.stringify(bad))
+  check('发文件：文件不存在时不发任何动作', mock.actions.filter((a) => String(a.action).startsWith('upload_')).length === 0)
+  const statusAfterBad = JSON.parse(await statusTool.execute({}))
+  check(
+    '发文件：失败记进丢弃台账（reason=not-found）',
+    statusAfterBad.recentDropped.some((d) => d.reason === 'not-found' && d.via === 'tool'),
+    JSON.stringify(statusAfterBad.recentDropped.at(-1)),
+  )
+
+  // ④ 群目标：走 upload_group_file
+  mock.actions.length = 0
+  asQQTurn()
+  await sendFile.execute({ path: filePath, groupId: '2001' })
+  await waitFor(() => mock.actions.some((a) => a.action === 'upload_group_file'))
+  const groupUpload = mock.actions.find((a) => a.action === 'upload_group_file')
+  check('发文件到群：走 upload_group_file', !!groupUpload, JSON.stringify(mock.actions.map((a) => a.action)))
+  check('发文件到群：group_id 正确', String(groupUpload?.params?.group_id) === '2001', String(groupUpload?.params?.group_id))
+
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// 11) 卸载：传输必须干净停掉
 for (const d of state.disposers) await d()
 check('dispose 后连接已关闭', await waitFor(() => mock.connected === false, 2000))
 await mock.close()

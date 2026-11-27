@@ -1,6 +1,6 @@
 {
   "name": "dsh-qq-bridge",
-  "version": "0.1.3",
+  "version": "0.2.1",
   "type": "module",
   "main": "index.js",
   "description": "Bridge one fixed DSH session to QQ (OneBot/NapCat) and keep its context: fail-closed whitelist, @/nickname wake, configurable-probability wake, everything else only recorded. 把一个固定的 DSH 会话接到 QQ（OneBot/NapCat）：白名单 + @/昵称必唤醒 + 概率唤醒，其余只记录，保留原上下文。",
@@ -22,14 +22,15 @@
   "bugs": {
     "url": "https://github.com/sj244/dsh-qq-bridge/issues"
   },
+  "engines": {
+    "dsh": ">=0.2.0-0 <0.3.0"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "inject": [
-        "@deepseek-ai/dsh-client-ui-settings"
-      ],
+      "inject": [],
       "platform": "web"
     }
   },
@@ -48,7 +49,6 @@
     "stickers.js",
     "client",
     "assets",
-    "screenshots.json",
     "cordis.patch.yml",
     "README.md",
     "DESIGN.md",

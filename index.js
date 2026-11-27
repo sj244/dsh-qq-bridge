@@ -14,7 +14,7 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import Schema from '@deepseek-ai/schemastery'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -57,37 +57,36 @@ export const name = 'qq-bridge'
 
 export const inject = ['agents', 'tools', 'settings']
 
-// 导出是为了让测试能断言“浏览器半的卡片 key”与它一致 —— 不一致的话界面上会静默什么都不出现。
+// profile 里这一条插件的 entry id：宿主按 entry id 组织「插件配置」页，
+// 也是 `settings.update(NS, patch)` 的命名空间。
 export const NS = 'qq-bridge'
 
-/**
- * 这个宿主的 `settings` 服务是不是“老模型”（有 register/get）。导出以便测试。
- *
- * DSH #677 / 0.2.0 删掉了 register/get：设置表单改为从插件自己的 `Config` schema 派生。
- * 判断必须**按方法探测**，不能按版本号 —— 老版本里 register 在，新版本里它只是没了；
- * 而在 `apply()` 里直接调用它会让整条 fiber failed（客户端半却照样显示 tab，很难查）。
- */
-export function hasLegacySettings(service) {
-  return typeof service?.register === 'function' && typeof service?.get === 'function'
-}
-const PLUGIN_TAG = 'qq-bridge'
 /** 包名（v4 消息格式里 producer 归属用）。 */
 const PACKAGE = 'dsh-qq-bridge'
 
 /**
- * 注入消息用的 source，按宿主能力分叉（导出以便测试）。
+ * 注入消息用的 source（导出以便测试）。
  *
- * DSH 0.2.0 的消息格式 v4 **废弃了 `{ kind: 'plugin', plugin }` 包装**：
+ * DSH 0.2.x 的消息格式 v4 **不接受 `{ kind: 'plugin', plugin }` 包装**：
  * `assertV4MessageSources` 会对 `kind === 'plugin'` 直接抛
- * “format v4 message requires a producer-owned source kind”（真机 2026-10-01，QQ 唤醒的轮次整个失败）。
- * 正确形状是 producer-owned 的 `{ kind: 'plugin:<包名>' }`（= 格式迁移里 `producerKind()`
- * 对未知第三方插件产出的结果）。0.1.5 仍是 v3，保留老写法。
+ * “format v4 message requires a producer-owned source kind”（2026-10-01 真机，QQ 唤醒的轮次整个失败）。
+ * 正确形状是 producer-owned 的 `{ kind: 'plugin:<包名>' }`。
  */
-export function injectedMessageSource(legacy) {
-  return legacy ? { kind: 'plugin', plugin: PLUGIN_TAG } : { kind: `plugin:${PACKAGE}` }
+export function injectedMessageSource() {
+  return { kind: `plugin:${PACKAGE}` }
 }
-/** 包名：与 `client/client.js` 里 `__ModuleLoader__.load({id})` 的值必须一致。 */
-const PACKAGE_NAME = 'dsh-qq-bridge'
+
+/**
+ * 读一个配置项（导出以便测试）。
+ *
+ * 标了 `.volatile()` 的字段在运行时**不是值本身**，而是 `{ get() }` 访问器
+ * （设置页改它们能就地生效、不重启插件）；普通字段仍然是值。
+ * 不解包会把访问器对象当成值用 —— `String(accessor)` 就是 "[object Object]"。
+ */
+export function configValue(source, key) {
+  const raw = source?.[key]
+  return raw !== null && typeof raw === 'object' && typeof raw.get === 'function' ? raw.get() : raw
+}
 const MAX_BUFFER = 200
 const MAX_LOG = 200
 const MAX_OUTBOX = 50
@@ -109,77 +108,48 @@ const MAX_IMAGE_CACHE_BYTES = 64 * 1024 * 1024
 const MAX_IMAGE_CACHE_FILES = 300
 /** 摘要默认取最近几条（`recentChatLimit` 的默认值）。 */
 const DEFAULT_RECENT_CHAT_LIMIT = 8
+/** 单个文件的大小上限：QQ / NapCat 会拒更大的；这里先自己挡一道，别把 WS 撑爆。 */
+const MAX_FILE_BYTES = 100 * 1024 * 1024
+
 /** `qq_bridge_sticker` 的 `list` 最多列几条。 */
 const MAX_STICKER_LIST = 50
 /** `list` 里每条描述截断到多少字（紧凑列表，别把上下文吃掉）。 */
 const MAX_STICKER_DESC = 40
 
 export const Config = Schema.object({
-  targetSessionId: Schema.string().default('').description('固定目标会话 id；留空则用 settings 里的值。'),
-  agentPreset: Schema.string().default('').description('resume 目标会话时挂载的 preset；留空沿用 header 记录。'),
-  statePath: Schema.string().default('').description('状态文件路径；留空 = $DSH_HOME/qq-bridge-state.json'),
-  debugTools: Schema.boolean().default(true).description('注册 qq_bridge_* 调试工具。'),
-  // ── M2：OneBot 传输 ────────────────────────────────────────────────────────
-  onebotUrl: Schema.string().default('').description('NapCat 的正向 WS 地址，如 ws://127.0.0.1:3001；留空 = 不启用传输。'),
-  accessTokenEnv: Schema.string().default('').role('credential-ref').description('存放 access_token 的凭据引用名（环境变量名），经 ctx.credentials 解析；不要明文写 token。'),
-  selfId: Schema.string().default('').description('机器人自己的 QQ 号；留空则连上后调 get_login_info 自动获取。'),
-  replyWithQuote: Schema.boolean().default(false).description('回复时引用触发那条消息（[CQ:reply]）。'),
-  atOnlyInGroup: Schema.boolean().default(false).description('群里只有被 @ 才处理（比概率唤醒更严的闸门）。'),
-  stripMarkdown: Schema.boolean().default(true).description('出站前去掉 Markdown 标记（QQ 不渲染）。'),
-  replyMode: Schema.string().default('marker').description("出站方式：'marker'（默认，只发 [QQ]…[/QQ] 块里的内容）｜'tool'（不用标记块，改由 qq_bridge_send 工具发送）｜'always'（整轮回复都发，旧行为）。"),
-  delivery: Schema.string().default('auto').description("QQ 消息怎么投递给目标会话：'auto'（默认，**目标正忙就插话** steer、空闲时排队）｜'followup'（永远排队成独立一轮）｜'steer'（永远插话）。"),
-  visionModel: Schema.string().default('').description('用来给图片写描述的多模态模型，"provider/model"；留空 = 自动找第一个支持图片输入的模型。'),
-  heartbeatTimeoutMs: Schema.number().default(90000).description('多久没有任何 WS 流量就判定连接已死并重连。'),
-  // ── M5：NapCat 自助托管 ───────────────────────────────────────────────────
-  // 注意：这些只是**参数**；插件加载时绝不下载或执行任何东西，
-  // 一切都要靠显式调用 qq_bridge_napcat 工具。
-  napcatInstallDir: Schema.string().default('').description('NapCat 安装目录；留空 = $DSH_HOME/napcat。'),
-  napcatDataDir: Schema.string().default('').description('NapCat 隔离数据目录；留空 = <安装目录>/qqdata。'),
-  napcatVersion: Schema.string().default('').description('要装的 NapCat 版本 tag（如 v4.18.28）；留空 = 最新。'),
+  targetSessionId: Schema.string().default('').description('固定目标会话 id —— 决定在跟哪个会话说话；留空 = 不驱动任何会话。').volatile(),
+  agentPreset: Schema.string().default('').description('resume 目标会话时挂载的 agent preset；留空 = 沿用会话 header 里记录的。').volatile(),
+  statePath: Schema.string().default('').description('状态文件路径（最近聊天缓冲 + 唤醒日志 + 出站目的地）；留空 = $DSH_HOME/qq-bridge-state.json'),
+  debugTools: Schema.boolean().default(true).description('注册 qq_bridge_status / transport / simulate 这类排障工具。'),
+  // ── 唤醒策略 ──────────────────────────────────────────────────────────────
+  nicknames: Schema.array(Schema.string()).default(['244']).description('叫到这些名字必然唤醒；可写多个（如 244、小助手）。').volatile(),
+  wakeProbability: Schema.number().default(0.05).description('既没被 @、也没叫名字时，按这个概率唤醒（0–1）。默认 0.05 = 5%；嫌耗 token 就调小。').volatile(),
+  whitelist: Schema.array(Schema.string()).default([]).description('允许唤醒的私聊 QQ 号；空 = 谁都不能唤醒（fail-closed）。').volatile(),
+  groupWhitelist: Schema.array(Schema.string()).default([]).description('允许唤醒的群号；空 = 任何群都不唤醒。').volatile(),
+  attachRecentChat: Schema.boolean().default(true).description('唤醒时，是否把未唤醒期间的聊天记录一并附上。').volatile(),
+  recentChatLimit: Schema.number().default(DEFAULT_RECENT_CHAT_LIMIT).description('上面那段摘要最多带最近几条（0–200）。').volatile(),
+  // ── 投递与出站 ────────────────────────────────────────────────────────────
+  delivery: Schema.string().default('auto').description("投递方式：'auto' = 目标正忙时插话（steer）、空闲时排队（默认，最像群聊）｜'followup' = 永远排队成独立一轮｜'steer' = 永远插话。").volatile(),
+  replyMode: Schema.string().default('marker').description("出站闸门：'marker' = 标记块发送（默认）｜'tool' = 关掉标记块，改用 qq_bridge_send 工具发送｜'always' = 整轮都发（旧行为，慎用）。").volatile(),
+  replyMaxChars: Schema.number().default(1500).description('出站文本的字数上限（下限 100）；超过就不发送，请缩短后重发。').volatile(),
+  replyWithQuote: Schema.boolean().default(false).description('回复时引用触发的那条消息（[CQ:reply]）。').volatile(),
+  atOnlyInGroup: Schema.boolean().default(false).description('群里只有被 @ 才处理（比概率唤醒更严的闸门）。').volatile(),
+  stripMarkdown: Schema.boolean().default(true).description('出站前去掉 Markdown 标记（QQ 不渲染，留着只是噪音）。').volatile(),
+  // ── OneBot 传输 ───────────────────────────────────────────────────────────
+  onebotUrl: Schema.string().default('').description('NapCat 的正向 WS 地址，如 ws://127.0.0.1:3001；留空 = 完全不启用传输。').volatile(),
+  accessTokenEnv: Schema.string().default('').role('credential-ref').description('access_token 所在的凭据引用名（环境变量名），经 ctx.credentials 解析；别写明文 token。').volatile(),
+  selfId: Schema.string().default('').description('机器人自己的 QQ 号；留空 = 连上后调 get_login_info 自动获取。').volatile(),
+  heartbeatTimeoutMs: Schema.number().default(90000).description('多久没有任何 WS 流量就判定连接已死并重连。').volatile(),
+  visionModel: Schema.string().default('').description('给图片写描述的多模态模型，形如 provider/model；留空 = 自动找第一个支持图片输入的模型。').volatile(),
+  // ── NapCat 自助托管 ───────────────────────────────────────────────────────
+  // 这些只是参数：插件加载时绝不下载或执行任何东西，一切都要靠显式调用 qq_bridge_napcat。
+  napcatInstallDir: Schema.string().default('').description('NapCat 安装目录；留空 = $DSH_HOME/napcat。').volatile(),
+  napcatDataDir: Schema.string().default('').description('NapCat 隔离数据目录；留空 = <安装目录>/qqdata。该目录与桌面版 QQ 的数据目录分开。').volatile(),
+  napcatVersion: Schema.string().default('').description('要下载的 NapCat 版本 tag（如 v4.18.28）；留空 = 最新。').volatile(),
   napcatAsset: Schema.string().default(DEFAULT_ASSET).description('要下载的发行资产名。'),
-  downloadProxy: Schema.string().default('').description('下载用的 HTTP 代理（如 http://127.0.0.1:7890）；留空 = 读环境变量，再不行直连。'),
-  onebotPort: Schema.number().default(3001).description('写进 NapCat 配置、并用来连的正向 WS 端口。'),
-  qqNumber: Schema.string().default('').description('机器人自己的 QQ 号，仅用于配置与显示；启动不再传 -q，由扫码登录。'),
-  // 以下是 settings 命名空间的 composition base（装好的默认值）：
-  // 设置界面里的用户层会覆盖它们。
-  nicknames: Schema.array(Schema.string()).default(['244']),
-  wakeProbability: Schema.number().default(0.05),
-  whitelist: Schema.array(Schema.string()).default([]),
-  groupWhitelist: Schema.array(Schema.string()).default([]),
-})
-
-// 用户可编辑设置：注册成 settings 命名空间后，会持久化到 settings.yaml，
-// 并出现在 Settings 界面里（昵称 / 白名单 / 概率 / 目标会话 / 传输都在这）。
-//
-// ⚠️ **每个键都要有 description**：这个 Schema 直接生成设置界面上的表单，
-// 没有描述就只剩一个裸键名，用户根本不知道该怎么填（M3）。
-const BridgeSettings = Schema.object({
-  targetSessionId: Schema.string().default('').description('固定目标会话 id —— 决定"在跟哪个会话说话"；留空 = 不驱动任何会话。'),
-  nicknames: Schema.array(Schema.string()).default(['244']).description('叫到这些名字必然唤醒；可加多个（如 244、小助手）。'),
-  wakeProbability: Schema.number().default(0.05).description('既没被 @、也没叫名字时，按这个概率唤醒（0–1）。默认 0.05 = 5%；嫌耗 token 就调小。'),
-  whitelist: Schema.array(Schema.string()).default([]).description('允许唤醒的**私聊** QQ 号；空 = 谁都不能唤醒（fail-closed）。'),
-  groupWhitelist: Schema.array(Schema.string()).default([]).description('允许唤醒的**群**号；空 = 任何群都不唤醒。'),
-  attachRecentChat: Schema.boolean().default(true).description('唤醒时，是否把"未唤醒期间"的聊天记录一并附上。'),
-  recentChatLimit: Schema.number().default(DEFAULT_RECENT_CHAT_LIMIT).description('上面那段摘要最多带最近几条（0–200）。'),
-  replyMaxChars: Schema.number().default(1500).description('出站文本的字数上限（下限 100）；超过就不发送，请缩短后重发。'),
-  // M2
-  onebotUrl: Schema.string().default('').description('NapCat 的正向 WS 地址，如 ws://127.0.0.1:3001；留空 = 完全不启用传输。'),
-  accessTokenEnv: Schema.string().default('').role('credential-ref').description('access_token 所在的**凭据引用名**（环境变量名）；别写明文 token。'),
-  selfId: Schema.string().default('').description('机器人自己的 QQ 号；留空 = 连上后自动获取。'),
-  replyWithQuote: Schema.boolean().default(false).description('回复时引用触发的那条消息。'),
-  atOnlyInGroup: Schema.boolean().default(false).description('群里只有被 @ 才处理（比概率唤醒更严的闸门）。'),
-  stripMarkdown: Schema.boolean().default(true).description('出站前去掉 Markdown 标记（QQ 不渲染）。'),
-  replyMode: Schema.string().default('marker').description("出站闸门（开关）：'marker' = 标记块发送（默认）｜'tool' = **关掉标记块**，改用 qq_bridge_send 工具发送｜'always' = 整轮都发（旧行为，慎用）。"),
-  delivery: Schema.string().default('auto').description("投递方式：'auto' = 目标正忙时**插话**（steer）、空闲时排队（默认，最像群聊）｜'followup' = 永远排队成独立一轮｜'steer' = 永远插话。"),
-  visionModel: Schema.string().default('').description('给图片写描述的多模态模型，形如 provider/model；留空 = 自动找第一个支持图片输入的模型。'),
-  agentPreset: Schema.string().default('').description('resume 目标会话时挂载的 agent preset；留空 = 沿用会话 header 里记录的。'),
-  // M5
-  napcatInstallDir: Schema.string().default('').description('NapCat 安装目录；留空 = $DSH_HOME/napcat。'),
-  napcatDataDir: Schema.string().default('').description('NapCat 隔离数据目录；留空 = <安装目录>/qqdata。该目录隔离了桌面版 QQ 的数据。'),
-  napcatVersion: Schema.string().default('').description('要下载的 NapCat 版本 tag（如 v4.18.28）；留空 = 最新。'),
-  downloadProxy: Schema.string().default('').description('下载 NapCat 用的 HTTP 代理（如 http://127.0.0.1:7890）；留空 = 读环境变量，再不行直连。'),
-  onebotPort: Schema.number().default(3001).description('写进 NapCat 配置、并用来连的正向 WS 端口。'),
-  qqNumber: Schema.string().default('').description('机器人自己的 QQ 号，仅用于配置与显示；启动不再传 -q，由扫码登录。'),
+  downloadProxy: Schema.string().default('').description('下载 NapCat 用的 HTTP 代理（如 http://127.0.0.1:7890）；留空 = 读环境变量，再不行直连。').volatile(),
+  onebotPort: Schema.number().default(3001).description('写进 NapCat 配置、并用来连的正向 WS 端口。').volatile(),
+  qqNumber: Schema.string().default('').description('机器人自己的 QQ 号：写进 NapCat 配置，并在启动时作为 -q 快速登录参数。').volatile(),
 })
 
 /** OneBot 非文本消息段 → 可读占位符。
@@ -308,337 +278,114 @@ export function apply(ctx, config) {
 
   // ── settings ───────────────────────────────────────────────────────────────
   //
-  // 两代宿主的模型不同（DSH #677 / 0.2.0）：
-  //   0.1.5-rc.3：`settings` 有 register/get —— 插件**另开一个命名空间**存用户层设置，
-  //               客户端卡片按命名空间派发（`settings.plugin.item` + key = NS）。
-  //   0.2.0     ：register/get **已被删除**，表单改为从插件自己的 `Config` schema 派生，
-  //               宿主用 describe/update/replace/mutate 直接读写这个 entry 的配置。
-  // ⚠️ 在 0.2.0 上再无条件调 register，会在 `apply()` 里抛 TypeError → **整条 fiber failed**；
-  //    而客户端半因为包里声明了 `dsh.client` 照样进 boot graph，现象是“设置页有 tab、
-  //    卡片却说没有可写设置服务”（2026-10-01 桌面端真机）。同机型旁证：`dsh-at-file` 也调
-  //    register，同样 failed。所以这里**按方法探测**，不按版本号。
+  // 0.2.x 的模型：设置表单由宿主**按本插件的 `Config` schema 自动生成**，
+  // 用户改的值写进 profile 的 `cordis.patch.yml`，`apply(ctx, config)` 收到的就是合并后的值
+  // （schema 默认值 → bundle patch → 用户层）。所以插件这边只需要读 `config`：
+  // 不注册 settings 命名空间，也不自己落盘。
+  //
+  // 老宿主（0.1.5 那一代有 `settings.register`/`get`）**不再支持**：
+  // package.json 的 `engines.dsh` 会把安装挡在 0.2.0 之前。
   const settingsService = ctx.settings
-  const legacySettings = hasLegacySettings(settingsService)
-
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
-  /**
-   * 用户设置的落盘位置（0.2.0 专用）。
-   * 0.2.0 的宿主设置桥不给第三方插件可写域（见 docs/dsh-0.2.0-migration.md），
-   * 所以照抄 @linxin666/dsh-client-ui-skin-center 的做法：自己挂一条**只服务本机**的接口，
-   * 值写在自己的文件里。优先级：本文件 > composition config（见 readSettings）。
-   * 放在 statePath 同一个目录，测试里天然落在临时目录。
-   */
-  const settingsPath = join(dirname(config.statePath || join(home, 'qq-bridge-state.json')), 'qq-bridge-settings.json')
-  if (!legacySettings) {
-    logger.warn(
-      '这个宿主没有 settings.register（0.2.0 起设置表单从插件 Config 派生）：' +
-        '设置请直接在「插件配置」页里改，值从 entry 配置读；本插件不再单独注册设置命名空间。',
-    )
-    // 新模型的入口：让这个 entry 自动生成设置页。
-    // ⚠️ 签名是 configure(presentation, owner = this.ctx.fiber) —— 不传 owner 会注册到
-    // settings 服务**自己的** fiber 上，等于没给我们的 entry 注册页面策略，describe() 里
-    // 就不会有 qq-bridge（真机上四种 key 全 unavailable 就是这么来的，2026-10-01）。
-    // TODO(0.2.0): 平台修好第三方插件的设置桥后这里可以简化；若届时客户端仍拿不到可写域，
-    // 再考虑自建 client↔host 设置通道（见 docs/dsh-0.2.0-migration.md 的 TODO 节）。
-    try {
-      settingsService?.configure?.({ auto: true }, ctx.fiber)
-    } catch (error) {
-      logger.warn(`settings.configure 失败：${error?.message ?? error}`)
-    }
-  }
 
-  if (legacySettings) {
-    ctx.settings.register(NS, BridgeSettings, {
-      base: {
-        targetSessionId: config.targetSessionId || '',
-        nicknames: config.nicknames ?? ['244'],
-        wakeProbability: config.wakeProbability ?? 0.05,
-        whitelist: config.whitelist ?? [],
-        groupWhitelist: config.groupWhitelist ?? [],
-        onebotUrl: config.onebotUrl ?? '',
-        accessTokenEnv: config.accessTokenEnv ?? '',
-        selfId: config.selfId ?? '',
-        replyWithQuote: config.replyWithQuote === true,
-        atOnlyInGroup: config.atOnlyInGroup === true,
-        stripMarkdown: config.stripMarkdown !== false,
-        replyMode: normalizeReplyMode(config.replyMode),
-        delivery: normalizeDelivery(config.delivery),
-        napcatInstallDir: config.napcatInstallDir ?? '',
-        napcatDataDir: config.napcatDataDir ?? '',
-        napcatVersion: config.napcatVersion ?? '',
-        downloadProxy: config.downloadProxy ?? '',
-        onebotPort: config.onebotPort ?? 3001,
-        qqNumber: config.qqNumber ?? '',
-      },
-        applies: 'live',
-    })
+  // 让这个 entry 在「插件配置」页里自动生成表单。
+  // ⚠️ 签名是 configure(presentation, owner = ctx.fiber)：不传 owner 会把策略注册到
+  // settings 服务自己的 fiber 上，describe() 里就没有我们这一条（2026-10-01 真机踩过）。
+  try {
+    settingsService?.configure?.({ auto: true }, ctx.fiber)
+  } catch (error) {
+    logger.warn(`settings.configure 失败：${error?.message ?? error}`)
   }
 
   function readSettings() {
-    // 老模型：用户层在 settings 命名空间里，盖在 config（composition base）之上。
-    // 新模型（0.2.0）：没有命名空间，**config 本身就是用户改过的值**。
-    let stored
-    if (legacySettings) {
-      // 0.1.5：用户层在 settings 命名空间里（设置界面写它）。
-      try {
-        stored = ctx.settings.get(NS)
-      } catch {
-        stored = undefined
-      }
-    } else {
-      // 0.2.0：设置桥拿不到可写域 → 用户改的值在我们自己的文件里（由设置接口写入）。
-      stored = readSettingsFile()
-    }
-    const s = { ...(stored ?? {}) }
+    // 唯一来源：`config`（schema 默认值 + bundle patch + profile 里用户改的值）。
+    const c = config ?? {}
+    /**
+     * 取一个配置项。
+     *
+     * ⚠️ 标了 `.volatile()` 的字段在运行时**不是值本身**，而是 `{ get() }` 访问器
+     * （设置页改它们能就地生效、不重启插件）。普通字段仍然是值本身。
+     * 不解包就会把访问器对象当成值用（`String(obj)` 变成 "[object Object]" 那种）。
+     */
+    const val = (key) => configValue(c, key)
     return {
-      targetSessionId: String(s.targetSessionId || config.targetSessionId || '').trim(),
-      // 下面每一行都必须回落到 `config`：新模型下用户的值就在 config 里，
-      // 只回落到硬编码默认值会把用户配置悄悄丢掉（如昵称、群白名单）。
-      nicknames: (s.nicknames ?? config.nicknames ?? ['244']).map((n) => String(n)).filter((n) => n !== ''),
-      wakeProbability: clamp01(Number(s.wakeProbability ?? config.wakeProbability ?? 0.05)),
-      whitelist: (s.whitelist ?? config.whitelist ?? []).map(String),
-      groupWhitelist: (s.groupWhitelist ?? config.groupWhitelist ?? []).map(String),
-      attachRecentChat: (s.attachRecentChat ?? config.attachRecentChat) !== false,
-      recentChatLimit: Math.max(
-        0,
-        Math.min(200, Number(s.recentChatLimit ?? config.recentChatLimit ?? DEFAULT_RECENT_CHAT_LIMIT)),
-      ),
-      replyMaxChars: Math.max(100, Number(s.replyMaxChars ?? config.replyMaxChars ?? 1500)),
-      onebotUrl: String(s.onebotUrl ?? config.onebotUrl ?? '').trim(),
-      accessTokenEnv: String(s.accessTokenEnv ?? config.accessTokenEnv ?? '').trim(),
-      selfId: String(s.selfId ?? config.selfId ?? '').trim(),
-      replyWithQuote: (s.replyWithQuote ?? config.replyWithQuote) === true,
-      atOnlyInGroup: (s.atOnlyInGroup ?? config.atOnlyInGroup) === true,
-      stripMarkdown: (s.stripMarkdown ?? config.stripMarkdown) !== false,
-      replyMode: normalizeReplyMode(s.replyMode ?? config.replyMode),
-      delivery: normalizeDelivery(s.delivery ?? config.delivery),
-      visionModel: String(s.visionModel ?? config.visionModel ?? '').trim(),
-      agentPreset: String(s.agentPreset ?? config.agentPreset ?? '').trim(),
-      heartbeatTimeoutMs: Math.max(10000, Number(config.heartbeatTimeoutMs ?? 90000)),
-      napcatInstallDir: String(s.napcatInstallDir ?? config.napcatInstallDir ?? '').trim(),
-      napcatDataDir: String(s.napcatDataDir ?? config.napcatDataDir ?? '').trim(),
-      napcatVersion: String(s.napcatVersion ?? config.napcatVersion ?? '').trim(),
-      downloadProxy: String(s.downloadProxy ?? config.downloadProxy ?? '').trim(),
-      onebotPort: Math.max(1, Math.min(65535, Number(s.onebotPort ?? config.onebotPort ?? 3001))),
-      qqNumber: String(s.qqNumber ?? config.qqNumber ?? '').trim(),
+      targetSessionId: String(val('targetSessionId') || '').trim(),
+      nicknames: (val('nicknames') ?? ['244']).map((n) => String(n)).filter((n) => n !== ''),
+      wakeProbability: clamp01(Number(val('wakeProbability') ?? 0.05)),
+      whitelist: (val('whitelist') ?? []).map(String),
+      groupWhitelist: (val('groupWhitelist') ?? []).map(String),
+      attachRecentChat: val('attachRecentChat') !== false,
+      recentChatLimit: Math.max(0, Math.min(200, Number(val('recentChatLimit') ?? DEFAULT_RECENT_CHAT_LIMIT))),
+      replyMaxChars: Math.max(100, Number(val('replyMaxChars') ?? 1500)),
+      onebotUrl: String(val('onebotUrl') ?? '').trim(),
+      accessTokenEnv: String(val('accessTokenEnv') ?? '').trim(),
+      selfId: String(val('selfId') ?? '').trim(),
+      replyWithQuote: val('replyWithQuote') === true,
+      atOnlyInGroup: val('atOnlyInGroup') === true,
+      stripMarkdown: val('stripMarkdown') !== false,
+      replyMode: normalizeReplyMode(val('replyMode')),
+      delivery: normalizeDelivery(val('delivery')),
+      visionModel: String(val('visionModel') ?? '').trim(),
+      agentPreset: String(val('agentPreset') ?? '').trim(),
+      heartbeatTimeoutMs: Math.max(10000, Number(val('heartbeatTimeoutMs') ?? 90000)),
+      napcatInstallDir: String(val('napcatInstallDir') ?? '').trim(),
+      napcatDataDir: String(val('napcatDataDir') ?? '').trim(),
+      napcatVersion: String(val('napcatVersion') ?? '').trim(),
+      downloadProxy: String(val('downloadProxy') ?? '').trim(),
+      onebotPort: Math.max(1, Math.min(65535, Number(val('onebotPort') ?? 3001))),
+      qqNumber: String(val('qqNumber') ?? '').trim(),
     }
-  }
-
-  // ── 自己那层设置（0.2.0 专用：本机 HTTP 接口 + 自己的文件）──────────────────
-  //
-  // 为什么不直接用宿主 settings：0.2.0 的 `webUiSettings` 桥对第三方插件永远返回
-  // `unavailable`（证据与复现见 docs/dsh-0.2.0-migration.md）。范本：皮肤中心
-  // `@linxin666/dsh-client-ui-skin-center` —— `inject: ["webServer"]` + 自己的 `/api/...`
-  // + 自己落盘，全程不碰宿主 settings 服务。
-
-  /** 文件缓存（按 mtime 失效）：readSettings 在热路径上，别每次都读盘。 */
-  let settingsFileCache = { mtimeMs: -1, values: {} }
-
-  function readSettingsFile() {
-    try {
-      const st = statSync(settingsPath)
-      if (st.mtimeMs === settingsFileCache.mtimeMs) return settingsFileCache.values
-      const raw = JSON.parse(readFileSync(settingsPath, 'utf8'))
-      const values = raw && typeof raw === 'object' && raw.values && typeof raw.values === 'object' ? raw.values : {}
-      settingsFileCache = { mtimeMs: st.mtimeMs, values }
-      return values
-    } catch {
-      // 文件不存在/坏了都当“没有覆盖”，回落到 config。
-      settingsFileCache = { mtimeMs: -1, values: {} }
-      return {}
-    }
-  }
-
-  function writeSettingsFile(values) {
-    mkdirSync(dirname(settingsPath), { recursive: true })
-    const tmp = `${settingsPath}.tmp`
-    writeFileSync(tmp, `${JSON.stringify({ version: 1, values }, null, 2)}\n`, 'utf8')
-    renameSync(tmp, settingsPath)
-    settingsFileCache = { mtimeMs: -1, values: {} } // 让下次读取重新加载
-  }
-
-  /** 只认 schema 里有的键 —— 接口不写白名单之外的任何东西。 */
-  function knownSettingKeys() {
-    return new Set(Object.keys(BridgeSettings?.dict ?? {}))
-  }
-
-  function sendJson(res, status, payload) {
-    const body = JSON.stringify(payload)
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'content-length': Buffer.byteLength(body),
-    })
-    res.end(body)
-  }
-
-  /** 回环对端地址：`127.0.0.1`、`::1`，以及 IPv4 映射形态 `::ffff:127.0.0.1`。 */
-  function isLoopbackAddress(addr) {
-    const a = String(addr ?? '')
-    return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1'
-  }
-
-  /** 回环主机名：`127.0.0.1`、`localhost`、`::1`；端口不参与判定。 */
-  function isLoopbackHost(host) {
-    const h = String(host ?? '').toLowerCase().replace(/^\[/, '').replace(/\]$/, '')
-    return h === '127.0.0.1' || h === 'localhost' || h === '::1'
-  }
-
-  /** 从 `Origin` / `Referer` 里取主机名。取不到、或不是合法 URL 时返回 `null`。 */
-  function originHostOf(value) {
-    const raw = String(value ?? '').trim()
-    if (raw === '') return null
-    try {
-      return new URL(raw).hostname
-    } catch {
-      return null
-    }
-  }
-
-  /** `content-type` 是否声明了 JSON 请求体。大小写不敏感，允许带 `; charset=…`。 */
-  function isJsonContentType(req) {
-    return String(req?.headers?.['content-type'] ?? '').toLowerCase().startsWith('application/json')
   }
 
   /**
-   * 请求是否声明了非空请求体：`content-length` 大于 0，或带 `transfer-encoding`。
-   * 两条都不满足时按“没有请求体”处理 —— 调用方读到的也确实是空串。
+   * 排障：为什么「插件配置」页里没有本插件这一条。
+   *
+   * 宿主的 `SettingsForms.describe()` 只收 `configEditor.configuration()` 里满足这些条件的条目：
+   * ① parent 的 fiber entry id 是 `include`；② 该 id 在候选里**恰好出现一次**；
+   * ③ `entry.fiber.state === 2` 且 `entry.fiber.runtime` 非空；④ `entry.fiber.runtime.Config`
+   * 存在且带 `toJSON`（即插件真的导出了 Config schema）。
+   * 这段把每一条都量一遍，省得再靠猜。
    */
-  function requestHasBody(req) {
-    const headers = req?.headers ?? {}
-    const length = Number(headers['content-length'])
-    if (Number.isFinite(length) && length > 0) return true
-    return String(headers['transfer-encoding'] ?? '').trim() !== ''
-  }
-
-  /**
-   * 本机接口的准入判定：对端回环地址 + 请求来源 + 带体 POST 的 `content-type`。
-   *
-   * ⚠️ 只查对端地址不够。用户浏览器里的任意网页都能用无预检的 `fetch`
-   * （`mode: 'no-cors'`）打到 `http://127.0.0.1:<port>`：响应读不到，但副作用照发生 ——
-   * 改 `whitelist` / `targetSessionId`、POST `/api/qq-bridge/napcat/launch` 启动 NapCat。
-   * 对端地址挡不住这条路：请求确实发自本机，发起者是**浏览器里的别的页面**。
-   *
-   * `content-type` 只在请求体非空时要求 `application/json`，理由有两条：
-   * ① 跨站 `fetch` 用 `mode: 'no-cors'` 时，`content-type` 只能是 CORS 安全列表里的值
-   * （`text/plain`、`application/x-www-form-urlencoded`、`multipart/form-data`），
-   * 所以“带体的 POST 必须声明 JSON”已经把这条攻击挡住；
-   * ② 空体的 POST 改不了任何东西：设置接口没有请求体就没有 `set` / `unset`，
-   * NapCat 的三个动作只由 URL 决定。来源判定对所有请求都生效，那才是主防线。
-   *
-   * 判定顺序固定：地址 → 来源 → 带体 POST 的 `content-type`。放行返回 `null`，拒绝返回中文原因。
-   */
-  function checkLocalRequest(req) {
-    const addr = String(req?.socket?.remoteAddress ?? '')
-    if (!isLoopbackAddress(addr)) {
-      return `只接受本机请求（对端地址 ${addr === '' ? '未知' : addr}）。这个接口能改设置、也能启动 NapCat，不对外网或局域网开放。`
-    }
-    // 有 Origin 就只认它；没有 Origin 才看 Referer。两者都没有 = 命令行工具或卡片同源请求，放行。
-    const origin = String(req?.headers?.origin ?? '').trim()
-    const referer = String(req?.headers?.referer ?? '').trim()
-    const source = origin !== '' ? origin : referer
-    if (source !== '') {
-      const host = originHostOf(source)
-      if (host === null || !isLoopbackHost(host)) {
-        return `只接受本机页面发来的请求（来源 ${source} 不是本机）。请在本机打开的 DSH 界面里操作。`
+  function describeSettingsDiagnostics() {
+    try {
+      const settingsService = ctx.get('settings')
+      const editor = ctx.get('configEditor')
+      const rows = editor && typeof editor.entries === 'function' ? editor.entries() : []
+      const counts = new Map()
+      for (const row of rows) counts.set(row?.options?.id, (counts.get(row?.options?.id) ?? 0) + 1)
+      const mine = rows.filter((row) => String(row?.options?.id ?? '').includes('qq-bridge'))
+      let describe = null
+      try {
+        describe = settingsService && typeof settingsService.describe === 'function' ? settingsService.describe() : null
+      } catch (error) {
+        describe = { error: String(error?.message ?? error) }
       }
-    }
-    if (String(req?.method ?? '').toUpperCase() === 'POST' && requestHasBody(req) && !isJsonContentType(req)) {
-      const got = String(req?.headers?.['content-type'] ?? '')
-      return `带请求体的 POST 只接受 application/json（当前 content-type：${got === '' ? '空' : got}）。请补上 content-type: application/json 再试。`
-    }
-    return null
-  }
-
-  /**
-   * 设置接口与 NapCat 路由共用的准入闸门：放行返回 `false`，拒绝回 403 并返回 `true`。
-   * 两处各写一遍必然漏掉一边，所以统一走这一个函数。
-   */
-  function rejectLocalRequest(req, res) {
-    const reason = checkLocalRequest(req)
-    if (reason === null) return false
-    logger.warn(`本机接口拒绝了请求（${String(req?.method ?? '?')} ${String(req?.url ?? '')}）：${reason}`)
-    sendJson(res, 403, { ok: false, error: reason })
-    return true
-  }
-
-  async function readRequestBody(req, limit = 64 * 1024) {
-    const chunks = []
-    let size = 0
-    for await (const chunk of req) {
-      size += chunk.length
-      if (size > limit) throw new Error('body too large')
-      chunks.push(chunk)
-    }
-    return Buffer.concat(chunks).toString('utf8')
-  }
-
-  /**
-   * `/api/qq-bridge/settings` —— 设置卡片在 0.2.0 上的数据源。
-   *
-   * - `GET`  → `{ ok, values（生效值，含 config 回落）, overridden（用户显式设过的键） }`
-   * - `POST` → `{ set?: {...}, unset?: [...] }`：先过 schema 校验，再写文件，
-   *   最后跑一遍副作用（传输重连 / 用法说明重挂）。
-   *
-   * 准入判定见 `checkLocalRequest`：对端不是回环地址、来源不是本机、或 POST 没声明
-   * `application/json` 时一律 403。只写 schema 白名单里的键。
-   */
-  async function handleSettingsRequest(req, res) {
-    // 与 NapCat 路由共用同一道闸门，不许某一条路由自己少判一项。
-    if (rejectLocalRequest(req, res)) return
-    if (req.method === 'GET') {
-      return sendJson(res, 200, { ok: true, values: readSettings(), overridden: Object.keys(readSettingsFile()) })
-    }
-    if (req.method !== 'POST') {
-      return sendJson(res, 405, {
-        ok: false,
-        error: `这个接口只接受 GET 与 POST（当前是 ${String(req.method ?? '?')}）。请用 GET 读取设置，或用 POST 提交设置。`,
-      })
-    }
-
-    let payload
-    try {
-      payload = JSON.parse((await readRequestBody(req)) || '{}')
-    } catch (error) {
-      return sendJson(res, 400, {
-        ok: false,
-        error: `请求体不是合法 JSON（${error?.message ?? error}）。请检查请求体后重发。`,
-      })
-    }
-    const patch = payload?.set && typeof payload.set === 'object' ? payload.set : null
-    const unset = Array.isArray(payload?.unset) ? payload.unset.map(String) : []
-    if (!patch && unset.length === 0) {
-      return sendJson(res, 400, {
-        ok: false,
-        error: '请求里缺少 set 或 unset 字段。请给出 set（要改的键值）或 unset（要清掉的键）。',
-      })
-    }
-
-    const known = knownSettingKeys()
-    const next = { ...readSettingsFile() }
-    try {
-      // 走一遍 schema：非法值（比如 wakeProbability 写成 "abc"）在这里就被拦下。
-      const validate = typeof BridgeSettings === 'function' ? BridgeSettings : (v) => v
-      const merged = validate({ ...readSettings(), ...(patch ?? {}) })
-      for (const key of Object.keys(patch ?? {})) {
-        if (known.has(key)) next[key] = merged[key]
+      const describeList = Array.isArray(describe) ? describe : null
+      return {
+        hasSettingsService: Boolean(settingsService),
+        hasConfigEditor: Boolean(editor),
+        totalEditableRows: rows.length,
+        describeCount: describeList === null ? describe : describeList.length,
+        describeHasQQ: describeList === null ? null : describeList.some((d) => String(d?.ns ?? '').includes('qq')),
+        describeNamespaces: describeList === null ? null : describeList.map((d) => d?.ns).slice(0, 8),
+        rows: mine.map((row) => {
+          const runtime = row?.fiber?.runtime
+          const cfg = runtime === null || runtime === undefined ? undefined : runtime.Config
+          return {
+            id: row?.options?.id,
+            name: row?.options?.name,
+            duplicateCount: counts.get(row?.options?.id) ?? null,
+            fiberState: row?.fiber?.state ?? null,
+            runtimeMissing: runtime === null || runtime === undefined,
+            hasRuntimeConfig: Boolean(cfg),
+            configHasToJSON: Boolean(cfg && typeof cfg.toJSON === 'function'),
+            parentEntryId: row?.parent?.tree?.ctx?.fiber?.entry?.id ?? null,
+          }
+        }),
       }
     } catch (error) {
-      return sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
+      return { error: String(error?.message ?? error) }
     }
-    for (const key of unset) if (known.has(key)) delete next[key]
-
-    try {
-      writeSettingsFile(next)
-    } catch (error) {
-      return sendJson(res, 500, {
-        ok: false,
-        error: `设置文件写入失败（${error?.message ?? error}）。请检查 ${settingsPath} 所在目录的写入权限。`,
-      })
-    }
-    // 改完立刻生效：地址变了要重连、出站方式变了要重挂提示词。
-    applySettingChanges()
-    return sendJson(res, 200, { ok: true, values: readSettings(), overridden: Object.keys(next) })
   }
 
   // ── state (最近聊天缓冲 / 唤醒日志 / 出站采集 / 出站目的地) ──────────────────
@@ -1063,8 +810,8 @@ export function apply(ctx, config) {
   function makeMessage(text, extraBlocks = []) {
     return createUserMessage({
       content: [{ type: 'text', text }, ...extraBlocks],
-      // v4（0.2.0）拒绝 `kind:'plugin'`；按宿主能力写 producer-owned 形状（见 injectedMessageSource）。
-      source: injectedMessageSource(legacySettings),
+      // v4 消息只接受 producer-owned 的 `plugin:<包名>` 形状（见 injectedMessageSource）。
+      source: injectedMessageSource(),
     })
   }
 
@@ -1184,7 +931,7 @@ export function apply(ctx, config) {
           },
           { type: 'image', attachment: ref },
         ],
-        source: { kind: 'plugin', plugin: PLUGIN_TAG },
+        source: injectedMessageSource(),
       })
       let lastReason = '未知原因'
       // 多模态调用**有几率失败**（网络/限流/偶发空回复），一次失败就不发描述太亏了 ——
@@ -1756,71 +1503,61 @@ export function apply(ctx, config) {
     return { sent: 1, dropped: false, destination: dest }
   }
 
-  // 传输生命周期：建连、随插件卸载回收；settings 改了地址/token 就重连。
+  /**
+   * 把一个**本地文件**发到 QQ（NapCat 与本插件同机，所以直接给绝对路径即可，
+   * 不用把整份文件塞进 base64 —— 大文件那样会把 WebSocket 撑爆）。
+   *
+   * 与 `sendToQQ` 一样，返回 `{ sent, dropped, reason }`：
+   * 调用方按 `dropped` 记丢弃台账、按 `sent > 0` 记 outbox。
+   */
+  async function sendFileToQQ(filePath, destination, displayName) {
+    const dest = destination ?? state.lastDestination
+    if (!dest?.kind) {
+      logger.warn('file dropped: no destination yet')
+      return { sent: 0, dropped: true, reason: 'no-destination' }
+    }
+    if (!transport.isOpen()) {
+      logger.warn('file dropped: OneBot transport is not connected')
+      return { sent: 0, dropped: true, reason: 'not-connected' }
+    }
+    const path = String(filePath ?? '').trim()
+    if (path === '') return { sent: 0, dropped: true, reason: 'no-path' }
+
+    let size
+    try {
+      const st = statSync(path)
+      if (!st.isFile()) return { sent: 0, dropped: true, reason: 'not-a-file', path }
+      size = st.size
+    } catch (error) {
+      return { sent: 0, dropped: true, reason: 'not-found', path, error: String(error?.message ?? error) }
+    }
+    if (size > MAX_FILE_BYTES) {
+      logger.warn(`file dropped: too-large (${size} > ${MAX_FILE_BYTES})`)
+      return { sent: 0, dropped: true, reason: 'too-large', limit: MAX_FILE_BYTES, size }
+    }
+
+    const name = String(displayName ?? '').trim() || basename(path)
+    // OneBot 的两个动作：群文件 / 私聊文件。`name` 是接收方看到的名字。
+    if (dest.kind === 'group') {
+      await transport.call('upload_group_file', { group_id: dest.groupId, file: path, name })
+    } else {
+      await transport.call('upload_private_file', { user_id: dest.userId, file: path, name })
+    }
+    logger.info(`sent 1 file to ${dest.kind}:${dest.groupId ?? dest.userId} (${size} bytes)`)
+    return { sent: 1, dropped: false, destination: dest, name, size }
+  }
+
+  // 传输生命周期：建连、随插件卸载回收。
+  // 地址 / token 变了不需要“重连”逻辑：宿主会重新应用这个 entry（dispose + apply），
+  // 旧的 transport 随卸载回收，新的按新 config 重新建连。
   ctx.effect(() => {
     transport.start()
     return () => transport.dispose()
   })
 
-  // 只有“地址 / token 引用”变了才重连；改昵称、唤醒概率之类不该把连接掐了。
-  let lastTransportKey = `${readSettings().onebotUrl}\u0000${readSettings().accessTokenEnv}`
-
-  /** 设置变了之后的副作用：用法说明重挂 + 传输重连。老模型的 settings 事件与本机接口共用。 */
-  function applySettingChanges() {
-    const s = readSettings()
-
-    // 视觉模型的解析结果按设置签名缓存：`visionModel` 变了才丢缓存。
-    // 解析失败（`model` 为 `null`）不留到下一次设置变更 —— 之后补上视觉模型时，
-    // 改任何设置都会重试一次，不必专门去动 `visionModel` 的值。
-    // 成功的解析照旧按签名缓存，设置没变就不重复枚举模型列表。
-    if (visionModelCache.model === null) visionModelCache = { signature: null, model: null }
-
-    // 用法说明的正文是**挂载那一刻的快照**：设置或文案一变就要重挂。
-    // 判据在 `mountUsagePrompt()` 里比渲染后的正文，这里只管把它叫过来 ——
-    // 正文没变时它会自己早退，所以不必在外面再维护一份“依赖哪些设置”的清单。
-    const live = s.targetSessionId ? ctx.agents.get(s.targetSessionId) : undefined
-    if (live) mountUsagePrompt(live)
-
-    const key = `${s.onebotUrl}\u0000${s.accessTokenEnv}`
-    if (key === lastTransportKey) return
-    lastTransportKey = key
-    logger.info('onebot 配置变了，重连')
-    transport.reconnectNow()
-  }
-
-  // `settings/updated` 是老模型（settings 命名空间）的事件；0.2.0 没有它 ——
-  // 那边的配置变更由设置接口自己触发（applySettingChanges）。
-  if (legacySettings) ctx.on('settings/updated', guarded('settings/updated', (ns) => {
-    if (String(ns) !== NS) return
-    applySettingChanges()
-  }))
-
-  // 0.2.0：宿主设置桥写不了 → 自己挂一条**只服务本机**的设置接口（范本：皮肤中心的 /api/skin-center/...）。
-  // 可选注入：没有 webServer 服务的部署照常工作（只是卡片仍拿不到可写域）。
-  // ⚠️ **只在非老模型（0.2.0 那类）宿主上挂**：老模型（0.1.5）读的是 settings 命名空间、不读这个文件，
-  // 挂上去只会是个“改了不生效”的死接口。（`ctx.inject` 是 Cordis 核心 API，真实宿主一定有，
-  // 容错只是为了让不带它的极简测试桩也能跑。）
-  if (!legacySettings && typeof ctx.inject === 'function') ctx.inject(['webServer'], (scoped) => {
-    const server = scoped?.webServer
-    if (!server || typeof server.register !== 'function') return
-    try {
-      const dispose = server.register({
-        kind: 'exact',
-        path: '/api/qq-bridge/settings',
-        handler: handleSettingsRequest,
-      })
-      scoped.effect(() => () => {
-        try {
-          dispose()
-        } catch {
-          // 卸载时路由可能已经不在了，忽略
-        }
-      })
-      logger.info('设置接口已挂载：/api/qq-bridge/settings（仅本机）')
-    } catch (error) {
-      logger.warn(`设置接口挂载失败（可能同路径已被占用）：${error?.message ?? error}`)
-    }
-  })
+  // 配置变更不再需要插件自己订阅事件：用户在「插件配置」页改值后，
+  // 宿主会重新应用这个 entry（dispose + apply），传输与提示词都随新的 `config` 重建。
+  // 0.1.5 的 `settings/updated` 事件在 0.2.x 已经不存在了。
 
 
   // ── 出站：目标会话的回复 → QQ ────────────────────────────────────────────────
@@ -1934,23 +1671,30 @@ export function apply(ctx, config) {
       }
       // 只更新 pending：**绝不改正在跑的那一轮**的判定。
       let effect = 'pending 不变'
-      // ⚠️ 两个条件都要：`mine` 是“认出来了”（消息 id / 正文前缀），`plugin === PLUGIN_TAG`
-      // 是“来源字段还老实”时的兜底。**少任何一个都会哑火** —— 写这段时我先把后者删了，
-      // 测试立刻挂了 8 条（真实链路里前缀一定匹配，但别把正确性押在“一定”上）。
-      if (mine || (kind === 'plugin' && plugin === PLUGIN_TAG) || kind === `plugin:${PACKAGE}`) {
+      // ⚠️ 两个条件都要：`mine` 是“认出来了”（消息 id / 正文前缀），来源判据是
+      // “来源字段还老实”时的兜底。**少任何一个都会哑火** —— 早先删掉后者，测试立刻挂 8 条。
+      //
+      // 0.2.x 的 v4 消息把 producer 编进 `kind`（`plugin:<包名>`），不再有顶层 `plugin` 字段；
+      // 老形状 `{kind:'plugin', plugin}` 一起兜着，代价只是一次字符串比较。
+      const fromOurPlugin =
+        kind === `plugin:${PACKAGE}` || (kind === 'plugin' && plugin === NS)
+      if (mine || fromOurPlugin) {
         pendingFromQQ = true
         effect = 'pending=true（我们自己注入的 QQ 消息）'
       } else if (kind === 'user') {
         pendingFromQQ = false
         effect = 'pending=false（人在 DSH 里打字）'
-      } else if (kind === 'plugin' && plugin.startsWith('@deepseek-ai/')) {
-        // ⚠️ **harness 自己注入的上下文也走 user/message + plugin 来源** —— 每轮开头那段
-        // “Current runtime context…” 就是 `@deepseek-ai/dsh-system-prompt` 发的。
+      } else if (
+        kind.startsWith('plugin:@deepseek-ai/') ||
+        (kind === 'plugin' && plugin.startsWith('@deepseek-ai/'))
+      ) {
+        // ⚠️ **harness 自己注入的上下文也走 user/message + 插件来源** —— 每轮开头那段
+        // “Current runtime context…” 就是 harness 的系统提示插件发的。
         // 它**不是一轮的触发器**，只是这一轮的内容。早先把它当成“别的插件起的轮” → pending=false，
-        // 紧接着 turn/start 就快照到 false → 工具拒绝（真机哑火第 3 次，2026-09-30）。
+        // 紧接着 turn/start 就快照到 false → 工具拒绝（真机哑火，2026-09-30）。
         // 判据：harness 自家的插件包名都带 `@deepseek-ai/` 前缀。
         effect = '忽略（harness 注入的上下文，不是触发器）'
-      } else if (kind === 'plugin') {
+      } else if (kind === 'plugin' || kind.startsWith('plugin:')) {
         pendingFromQQ = false
         effect = 'pending=false（别的插件起的轮）'
       } else {
@@ -2133,37 +1877,6 @@ export function apply(ctx, config) {
 
   // ── 调试工具（config.debugTools 可关） ──────────────────────────────────────
 
-  /**
-   * M3：浏览器半（设置页那张卡片）到底有没有被 web 宿主组合进去。
-   *
-   * `clientModules` 由 dsh-client-modules 提供，只在 web 部署里存在：
-   * 它在**启动时**扫描启用的 loader 条目，把带 `dsh.client` 的包组合成 boot graph。
-   * 所以“改了 package.json 但没重启”在这里一眼就能看出来 —— 那是卡片不显示最常见的原因。
-   */
-  function clientHalfStatus() {
-    const cm = ctx.get('clientModules')
-    if (!cm || typeof cm.clientPath !== 'function') {
-      return { available: false, note: '这个部署没有 clientModules 服务（非 web 部署），设置卡片不适用' }
-    }
-    try {
-      const bundle = cm.clientPath(PACKAGE_NAME) ?? null
-      const graph = typeof cm.graph === 'function' ? cm.graph() : undefined
-      const entry = graph?.entries?.find((e) => e?.id === PACKAGE_NAME)
-      return {
-        available: true,
-        package: PACKAGE_NAME,
-        bundle,
-        inBootGraph: Boolean(entry),
-        cardKey: NS,
-        note: bundle
-          ? '设置 → 插件 → 插件配置 里应该有「QQ 桥接」卡片'
-          : '没找到浏览器半的 bundle：确认 package.json 的 dsh.client 与 exports["./client"]，然后重启 dsh web',
-      }
-    } catch (e) {
-      return { available: true, error: String(e?.message ?? e) }
-    }
-  }
-
   if (config.debugTools) {
     ctx.tools.register(defineTool({
       name: 'qq_bridge_status',
@@ -2196,9 +1909,11 @@ export function apply(ctx, config) {
           recentInboundSources: inboundProbe.slice(-5),
           // 出站闸门的实时状态：currentTurnFromQQ 才是决定“这一轮发不发”的那个
           gate: { pendingFromQQ, currentTurnFromQQ, turnActive, claimedFromQQ },
-          // M3：浏览器半有没有被 web 宿主组合进 boot graph。
-          // 界面里看不到卡片时先看这里 —— 最常见的原因是改了 package.json 没重启。
-          clientHalf: clientHalfStatus(),
+          // 设置只有一个来源：本 entry 的 config（在「插件配置」页里改）。
+          settingsSource: 'config',
+          // 排障：为什么「插件配置」页里没有这一条。设置页只列 configEditor 里
+          // parent 是 include、id 唯一、且 entry.fiber.runtime.Config 可解析（有 toJSON）的条目。
+          settingsDiagnostics: describeSettingsDiagnostics(),
           statePath,
         }, null, 2)
       },
@@ -2337,6 +2052,61 @@ export function apply(ctx, config) {
             length: result.length ?? null,
             destination: dest ?? state.lastDestination,
             sessionId: 'tool:qq_bridge_send',
+          })
+        }
+        return JSON.stringify(result, null, 2)
+      } catch (error) {
+        return JSON.stringify({ error: error?.message ?? String(error) }, null, 2)
+      }
+    },
+  }))
+
+  // ── 出站：把本地文件发到 QQ ──────────────────────────────────────────────────
+  //
+  // 与 `qq_bridge_send` 同一道来源闸门（非 QQ 轮第一次只问不做）、同一套台账。
+  // 走 OneBot 的 `upload_group_file` / `upload_private_file`，直接给绝对路径 ——
+  // NapCat 与本插件同机，不把整份文件 base64 塞进 WS。
+  ctx.tools.register(defineTool({
+    name: 'qq_bridge_send_file',
+    description:
+      '把一个**本机文件**发送到 QQ（默认发给最后一次入站的目的地）。' +
+      '适合发日志、截图、生成的文档、打包好的压缩包等。' +
+      '来源闸门与 qq_bridge_send 相同：在 DSH 界面里直接对话时，第一次调用只回一句确认、不发文件，' +
+      '同一轮里再调一次才真的发。' +
+      '文件必须在本机存在；超过 100 MB 不发（`reason: "too-large"`）；发出去会记进 outbox（via: tool）。',
+    parameters: {
+      path: { type: 'string', required: true, description: '要发送的文件的本地绝对路径。' },
+      name: { type: 'string', description: '接收方看到的文件名；留空则用路径里的文件名。' },
+      userId: { type: 'string', description: '私聊目标 QQ 号；与 groupId 二选一，都不给则用最后一次入站目的地。' },
+      groupId: { type: 'string', description: '群号；与 userId 二选一。' },
+    },
+    output: { schema: { type: 'string' }, render: (_a, v) => [{ type: 'text', text: v }] },
+    async execute(args) {
+      const blocked = outboundGate('qq_bridge_send_file')
+      if (blocked !== null) return blocked
+      const dest = args.groupId
+        ? { kind: 'group', groupId: String(args.groupId) }
+        : args.userId
+          ? { kind: 'private', userId: String(args.userId) }
+          : undefined
+      try {
+        const result = await sendFileToQQ(args.path, dest, args.name)
+        if (result?.sent > 0) {
+          recordOutbox({
+            sessionId: 'tool:qq_bridge_send_file',
+            via: 'tool',
+            nonQQTurn: !currentTurnFromQQ,
+            to: result?.destination ?? dest ?? state.lastDestination,
+            text: `[文件] ${result.name}（${result.size} 字节）`,
+          })
+        } else if (result?.dropped) {
+          recordDropped({
+            via: 'tool',
+            reason: result.reason,
+            limit: result.limit ?? null,
+            length: null,
+            destination: dest ?? state.lastDestination,
+            sessionId: 'tool:qq_bridge_send_file',
           })
         }
         return JSON.stringify(result, null, 2)
@@ -2879,141 +2649,6 @@ export function apply(ctx, config) {
     return { stopped: true }
   }
 
-  // ── 卡片上的三个操作按钮（打开 WebUI / 启动 NapCat / 打开文件夹）─────────────
-  //
-  // ⚠️ 这三条路由**不受 legacySettings 门控**：它们只管启动与打开，跟“设置值存在哪”无关，
-  //    两代宿主都要挂。仍然只服务本机 —— 它们能启动进程、能开文件管理器。
-
-  /**
-   * 读 NapCat 的 WebUI 地址（`<configDir>/webui.json`）。
-   *
-   * configDir 的取法与 napcatConfigure 一致：隔离数据目录里没有 `webui.json` 时，
-   * 才用安装目录或 QQ 那边已有的那个。
-   * 返回值里**只有布尔量**说明 token 有没有；token 本身只拼进 webuiUrl，绝不写日志。
-   */
-  function readNapcatWebui() {
-    const s = readSettings()
-    const installDir = s.napcatInstallDir || defaultInstallDir(home)
-    const dataDir = napcatDataDirOf(s, installDir)
-    const hit = configDirCandidates({ installDir, qqPath: null, dataDir }).find((c) => c.hasWebUi === true)
-    const configDir = hit
-      ? hit.dir
-      : pickWriteConfigDir({ candidates: [], dataDir, fallback: napcatPaths(installDir).configDir })
-    let cfg
-    try {
-      const parsed = JSON.parse(readFileSync(join(configDir, 'webui.json'), 'utf8'))
-      cfg = parsed && typeof parsed === 'object' ? parsed : undefined
-    } catch {
-      // 文件不存在或不是 JSON 都当“没读到” —— 卡片上会显示“没读到 webui.json”。
-      cfg = undefined
-    }
-    const host = String(cfg?.host || '127.0.0.1')
-    const port = Number(cfg?.port ?? 6099) || 6099
-    const token = typeof cfg?.token === 'string' ? cfg.token : ''
-    return {
-      ok: true,
-      installDir,
-      configDir,
-      configFound: cfg !== undefined,
-      port,
-      hasToken: token !== '',
-      webuiUrl: `http://${host}:${port}/webui${token === '' ? '' : `?token=${encodeURIComponent(token)}`}`,
-    }
-  }
-
-  /** 用系统文件管理器打开安装目录。Windows 用 explorer.exe，macOS 用 open，Linux 用 xdg-open。 */
-  function revealNapcatDir() {
-    const s = readSettings()
-    const installDir = s.napcatInstallDir || defaultInstallDir(home)
-    if (!existsSync(installDir)) throw new Error(`目录不存在：${installDir}`)
-    const command =
-      process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open'
-    const child = spawn(command, [installDir], { detached: true, stdio: 'ignore' })
-    // spawn 失败是异步的：不接 error 事件会变成未处理异常，把宿主一起带走。
-    child.on('error', (error) => logger.warn(`打开文件夹失败：${error?.message ?? error}`))
-    child.unref()
-    return installDir
-  }
-
-  /**
-   * 一个按钮 = 一条 exact 路由。统一在这里做三件事：准入判定（对端地址 + 来源 +
-   * POST 的 content-type）；动作失败也只回 JSON。动作失败用 200 + `{ ok: false, error }`
-   * —— 请求本身成功了，是动作没成。
-   */
-  function napcatRoute(method, run) {
-    return async (req, res) => {
-      // 与设置接口共用同一道闸门：这里能启动进程、能打开文件管理器，任何一条路由都不许绕过。
-      if (rejectLocalRequest(req, res)) return
-      if (String(req.method ?? '').toUpperCase() !== method) {
-        return sendJson(res, 405, {
-          ok: false,
-          error: `这个接口只接受 ${method} 请求（当前是 ${String(req.method ?? '?')}）。`,
-        })
-      }
-      try {
-        return sendJson(res, 200, await run())
-      } catch (error) {
-        return sendJson(res, 200, { ok: false, error: String(error?.message ?? error) })
-      }
-    }
-  }
-
-  // TODO: accessTokenEnv 留空时，可回退读 NapCat 的 onebot11*.json 里的 token（用户说可做可不做）。
-  // 可选注入：没有 webServer 服务的部署照常工作（只是卡片上的按钮拿不到地址）。
-  if (typeof ctx.inject === 'function') ctx.inject(['webServer'], (scoped) => {
-    const server = scoped?.webServer
-    if (!server || typeof server.register !== 'function') return
-    const disposes = []
-    try {
-      const routes = [
-        [
-          '/api/qq-bridge/napcat',
-          napcatRoute('GET', () => {
-            const info = readNapcatWebui()
-            // running / startedByPlugin 让卡片按钮显示真实状态，含外部启动的 NapCat。
-            return { ...info, installed: isNapcatInstalled(info.installDir), ...napcatRunning() }
-          }),
-        ],
-        [
-          '/api/qq-bridge/napcat/launch',
-          napcatRoute('POST', async () => {
-            // 已在运行时不重复启动：外部启动的 NapCat 也走这条判据。
-            if (napcatRunning().running) return { ok: false, error: 'NapCat 已在运行，未重复启动' }
-            const result = await napcatLaunch()
-            return { ...result, ok: true, message: `已启动 NapCat：${result.launched}` }
-          }),
-        ],
-        [
-          '/api/qq-bridge/napcat/reveal',
-          napcatRoute('POST', () => {
-            revealNapcatDir()
-            return { ok: true }
-          }),
-        ],
-      ]
-      for (const [path, handler] of routes) disposes.push(server.register({ kind: 'exact', path, handler }))
-      scoped.effect(() => () => {
-        for (const dispose of disposes) {
-          try {
-            dispose()
-          } catch {
-            // 卸载时路由可能已经不在了，忽略
-          }
-        }
-      })
-      logger.info('NapCat 操作接口已挂载：/api/qq-bridge/napcat{,/launch,/reveal}（仅本机）')
-    } catch (error) {
-      for (const dispose of disposes) {
-        try {
-          dispose()
-        } catch {
-          // 忽略
-        }
-      }
-      logger.warn(`NapCat 操作接口挂载失败（可能同路径已被占用）：${error?.message ?? error}`)
-    }
-  })
-
   // 这个工具**不受 debugTools 开关限制**：它是本插件的“一键”入口，不是调试工具。
   ctx.tools.register(defineTool({
     name: 'qq_bridge_napcat',
@@ -3165,6 +2800,11 @@ export function buildUsagePrompt(s = {}) {
             '  别拿它当回复通道 —— 它发出去的东西同样会进群，而且会被记进 outbox 台账。',
           ]),
     '- 发到群里的字 = 群里每个人都会看到的话。QQ 是聊天，不是工作台。',
+    '',
+    '【发文件】',
+    '- 要把本机文件（日志、截图、生成的文档、压缩包）发过去，用 `qq_bridge_send_file`：',
+    '  给它绝对路径；接收方看到的名字可以用 `name` 指定。超过 100 MB 会被拒。',
+    '- 它和 `qq_bridge_send` 走同一道来源闸门：不是 QQ 唤醒的那一轮，第一次调用只回确认、不发文件。',
     '',
     '【表情包】',
     '- 想发表情包就调 `qq_bridge_sticker`：用 `list` 看已登记的有哪些，用 `send` 按情绪（mood）或哈希发一张。',

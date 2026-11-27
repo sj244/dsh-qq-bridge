@@ -1,5 +1,60 @@
 # 更新日志 / Changelog
 
+## v0.2.1 — 2026-11-27
+
+新增「发文件」工具，并把 0.2.x 的设置页真正接通。
+
+- **新增工具 qq_bridge_send_file**：把一个**本机文件**发到 QQ（群用 `upload_group_file`、
+  私聊用 `upload_private_file`）。直接传绝对路径 —— NapCat 与本插件同机，不把整份文件 base64
+  塞进 WebSocket。参数 `path` / `name` / `userId` / `groupId`；
+  与 `qq_bridge_send` **共用同一道来源闸门**（非 QQ 轮第一次只回确认），
+  成功记 outbox（`via: tool`，文本标明 `[文件] 名称（字节）`），失败记丢弃台账
+  （`not-found` / `not-a-file` / `too-large` / `not-connected` / `no-destination`）。
+  单个文件上限 **100 MB**（QQ / NapCat 也会拒更大的）。
+- **设置页终于可用（0.2.x 的四个条件全补齐）**：
+  1. 插件条目要有 **`name`**，否则它只是 loader 内部的 `include:` 子项，设置文档拿不到 schema；
+  2. 插件必须导出 `Config`（`runtime.Config.toJSON` 存在）；
+  3. **Config 里至少要有一个 `.volatile()` 字段** —— 设置页只收 `volatileForm()` 非空的 schema，
+     写回也只允许 volatile 字段。据此把 25 个运行时开关标成 volatile；
+  4. 读配置要解包 volatile 访问器（运行时是 `{ get() }` 而不是值），统一走新增的 `configValue()`。
+- **浏览器半按宿主选座**：全家桶（`webUiSettings` 服务存在）→ 列表座位 `web-ui.plugin.item`；
+  原版 → 官方 keyed 座位 `plugins.bundle.config`（key = 包名）。听 `slots/changed` 迁移、绝不双挂。
+  客户端必须 `inject: ['slots']`，否则取 `ctx.slots` 会直接抛错且被静默吞掉。
+- **设置卡片里加了一行「怎么启动 NapCat」的提示**：很多人是让 AI 装的，不知道 NapCat 装在哪 ——
+  卡片底部写明双击 `<NapCat 安装目录>\launcher-win10.bat`（默认 `%USERPROFILE%\.dsh\napcat\NapCat.Shell`）、
+  首次要手机 QQ 扫码、WebUI 地址在 `webui.json`，并提示也可以让 AI 用 `qq_bridge_napcat` 的 `launch` 拉起。- **测试**：四套共 **463** 条断言（smoke 307 / onebot 41 / napcat 75 / stickers 40）。
+## v0.2.0 — 2026-11-27
+
+适配 DSH 0.2.x（在 0.2.2-rc.4 上开发与测试）。这是一次**破坏性版本**：不再支持 0.1.5 那一代宿主。
+
+- **设置只从插件 `Config` 派生**：0.2.x 删除了 `settings.register` / `settings.get`，
+  表单改由宿主按插件自己的 `Config` schema 自动生成，用户改的值落在 profile 的 `cordis.patch.yml`。
+  `readSettings()` 因此只读 `apply()` 收到的 `config`，不再有“命名空间 + 用户层”两层。
+- **删除浏览器半**：手写的 `client/client.js`（`__ModuleLoader__` bundle）与 `dsh.client` 清单、
+  `./client` 导出一并删除。0.2.x 的配置页自动生成，不再需要自建卡片；`settings.plugin.item` 这个插槽在新客户端里也已不存在。
+- **删除自建本机 HTTP 接口**：`/api/qq-bridge/settings`、`/api/qq-bridge/napcat{,/launch,/reveal}`
+  与它们依赖的准入判定（回环地址 + 来源 + `content-type`）全部移除 —— 这些路由只为那张卡片服务。
+  NapCat 的一切操作仍然走 `qq_bridge_napcat` 工具。
+- **删除 `settings/updated` 监听**：0.2.x 没有这个事件。改配置后宿主会重新 apply 这个 entry，
+  传输与常驻提示词随新 `config` 重建；视觉模型解析缓存也随之重置。
+- **注入消息的 source 固定为 v4 形状**：`{ kind: 'plugin:dsh-qq-bridge' }`。
+  v4 拒绝 `{ kind: 'plugin', plugin }`，0.1.5 的分支已删除。
+- **`package.json` 增加 `engines.dsh`**：`>=0.2.0-0 <0.3.0`。0.2.1-alpha.3 起兼容性检查优先读它。
+- **`Config` 与旧的 settings schema 合并**：`attachRecentChat`、`recentChatLimit`、`replyMaxChars`
+  原先只存在于 settings schema 里，现在补进 `Config`，配置页里才改得到；每个键都带说明。
+- **恢复浏览器半（双插槽，不探测环境）**：client/client.js 同时向两个设置插槽各注册一次 ——
+  原版 DSH 由官方插件页声明 settings.plugins.tab，@linxin666/dsh-web-all 由它自己的设置页声明
+  web-ui.plugin.item。插槽只在对应外壳声明它时存在，于是两处天然互斥、各长各的原生位置；
+  不去覆盖任何别的插件的 patch 行。读写统一走客户端服务 ctx.configForms（宿主的 Config 镜像 +
+  修订号栅栏），没有该服务的部署不挂界面、也不自造写入通道。- **可编辑配置项标成 .volatile()**：0.2.x 的设置页只收**含 volatile 字段**的 schema
+  （olatileForm() 为空就把整条跳过），写回也只允许 volatile 字段。因此把运行时能调的那些键
+  （昵称、白名单、概率、出站方式、OneBot 地址、字数上限、视觉模型等 25 个）标成 volatile；
+  statePath / debugTools / 
+apcatAsset 保持普通字段（改了本来也要重启）。
+  ⚠️ volatile 字段在运行时是 { get() } 访问器而非值本身，eadSettings() 统一经
+  configValue() 解包，否则会拿到对象。- **测试**：随代码删除卡片与 HTTP 路由用例，桩改为“config + 覆盖表 Proxy”。
+  四套共 419 条断言（`test-smoke` 277 / `test-onebot` 27 / `test-napcat` 75 / `test-stickers` 40）。
+
 ## 未发布
 
 - **修 issue #1：相邻重复的 `[QQ]` 块只发一次**：模型先写回答、再调工具、随后又把同一句重写一遍时，

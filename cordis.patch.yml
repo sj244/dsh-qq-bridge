@@ -1,4 +1,4 @@
-# dsh-qq-bridge bundle patch: one insert row carrying the whole plugin config.
+# dsh-qq-bridge bundle patch：一条 insert 行，携带整份插件配置。
 # 用户在 profile 的 cordis.patch.yml 里按 id 覆盖这一行；patch 会替换整份 config，
 # 所以要保留的键请全部重述。
 - insert:
@@ -49,7 +49,7 @@
         # 快速登录用的 QQ 号（需先用 QQ 手动成功登录过一次）
         qqNumber: ''
 
-        # ↓ 以下几项是 settings 命名空间 qq-bridge 的默认值（设置界面可覆盖）
+        # ↓ 唤醒策略的默认值（用户可在「插件配置」页里覆盖）
         nicknames: ['244', '小助手']
         # 非昵称消息的唤醒概率（5%）
         wakeProbability: 0.05

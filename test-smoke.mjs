@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
-import { apply, buildUsagePrompt, extractQQReply, hasLegacySettings, injectedMessageSource, inlineImageNotes, labelForSegment, mapOneBotNotice, normalizeDelivery, normalizeReplyMode, NS, truncateText } from './index.js'
+import { apply, buildUsagePrompt, Config, configValue, extractQQReply, injectedMessageSource, inlineImageNotes, labelForSegment, mapOneBotNotice, normalizeDelivery, normalizeReplyMode, NS, truncateText } from './index.js'
 import { hashOfBuffer, loadStickers, saveStickers, shortHash, upsertSticker } from './stickers.js'
 
 // 状态文件必须每次从零开始：这个会话的 $env:TEMP 是固定的，
@@ -59,10 +59,9 @@ writeFileSync(
 
 const registered = []
 const warnings = []
-// settings.get() 在真实运行时返回“composition base + 用户层”的合并值，
-// 这里必须如实模拟，否则 config 里的白名单/昵称会被丢掉。
+// 0.2.x 只有一个设置来源：传给 apply 的 config（见下面那个 Proxy）。
+// 用例仍用 `resolvedSettings.xxx = …` 覆盖个别键，Proxy 让 readSettings() 读到覆盖值。
 let resolvedSettings = {}
-const registeredSettings = []
 // 捕获 ctx.on 注册的处理器：出站闸门要看“这一轮是不是 QQ 唤醒的”，只有真的喂事件才测得到
 const handlers = {}
 // 默认没有 agent；“端到端时序”那条用例会临时塞一个假 agent 进来
@@ -76,14 +75,12 @@ let fakeLlm = null
 // 启动参数用例会塞这个：假 subprocess，只记 spawn 的 argv
 let fakeSubprocess = null
 let visionStreamCalls = 0
-/** 宿主半挂出来的 HTTP 路由（webServer 假实现收集用）。 */
-const capturedRoutes = []
 
 const ctx = {
   logger: { info() {}, warn: (m) => warnings.push(String(m)) },
   settings: {
-    register: (ns, schema, opts) => { registeredSettings.push({ ns, schema }); resolvedSettings = { ...(opts?.base ?? {}) }; return {} },
-    get: () => resolvedSettings,
+    // 0.2.x 的 settings 服务只用来给 entry 注册「自动生成配置页」的策略。
+    configure: () => () => {},
   },
   agents: {
     get: (id) => (fakeAgent && fakeAgent.id === id ? fakeAgent : undefined),
@@ -107,17 +104,10 @@ const ctx = {
     return undefined
   },
 }
-// 真实 Cordis ctx 一定有 ctx.inject（可选注入用它）；假 ctx 也补上，
-// 这样“设置接口”那条路能被离线测到。
+// 真实 Cordis ctx 一定有 ctx.inject（可选注入用它）；假 ctx 也补上。
 ctx.inject = (_deps, cb) => cb(ctx)
-ctx.webServer = {
-  register: (route) => {
-    capturedRoutes.push(route)
-    return () => {}
-  },
-}
 
-const config = {
+const configBase = {
   targetSessionId: 'session-smoke',
   agentPreset: '',
   statePath,
@@ -132,6 +122,22 @@ const config = {
   groupWhitelist: [],
 }
 
+/**
+ * readSettings() 在 0.2.x 只读 config。用“覆盖表优先”的 Proxy 把它交给 apply()：
+ * 用例里 `resolvedSettings.xxx = …` 于是照旧生效（这些写法原本是给 settings.get() 用的）。
+ * 覆盖值是 undefined 时按“没覆盖”处理 —— 用例常先存原值再还原，而原值本来就可能是 undefined。
+ */
+const config = new Proxy(configBase, {
+  get: (target, key) =>
+    key in resolvedSettings && resolvedSettings[key] !== undefined ? resolvedSettings[key] : target[key],
+  has: (target, key) => (key in resolvedSettings && resolvedSettings[key] !== undefined) || key in target,
+  ownKeys: (target) => [...new Set([...Object.keys(target), ...Object.keys(resolvedSettings)])],
+  getOwnPropertyDescriptor: (target, key) =>
+    key in resolvedSettings && resolvedSettings[key] !== undefined
+      ? { value: resolvedSettings[key], enumerable: true, configurable: true, writable: true }
+      : Object.getOwnPropertyDescriptor(target, key),
+})
+
 let failed = 0
 function check(label, cond, extra = '') {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${label}${extra ? '  ' + extra : ''}`)
@@ -143,20 +149,8 @@ apply(ctx, config)
 // 那会覆盖 `handlers['session/event']`。需要主 ctx 时序（主 ctx 的 state 与传输）的用例
 // 必须用这里保存的引用，否则喂进去的事件跑在别的 ctx 上（那些 ctx 的 state 是空的）。
 const mainSessionHandler = handlers['session/event']
-// legacy（0.1.5 形态）宿主上**不该**挂设置接口：老模型读 settings 命名空间、不读设置文件，
-// 挂上去只会是“改了不生效”的死接口。⚠️ 这条必须在**其它假 ctx 跑 apply 之前**断言 ——
-// 后面那些 `{...ctx}` 会继承主 ctx 的 webServer，往同一个数组里塞路由（第一版就被污染了）。
-check('legacy 宿主上不挂设置路由', !capturedRoutes.some((r) => r.path === '/api/qq-bridge/settings'))
-// 三个操作按钮**不**受 legacy 门控：它们只管启动与打开，跟“设置值存在哪”无关，两代宿主都要挂。
-check(
-  'legacy 宿主上也挂 napcat 操作路由（打开 WebUI / 启动 / 打开文件夹）',
-  ['/api/qq-bridge/napcat', '/api/qq-bridge/napcat/launch', '/api/qq-bridge/napcat/reveal'].every((p) =>
-    capturedRoutes.some((r) => r.path === p && r.kind === 'exact' && typeof r.handler === 'function'),
-  ),
-  JSON.stringify(capturedRoutes.map((r) => r.path)),
-)
 console.log('registered tools:', registered.map((t) => t.name).join(', '))
-check('apply 未抛错且注册了 7 个工具', registered.length === 7)
+check('apply 未抛错且注册了 8 个工具', registered.length === 8)
 
 const sim = registered.find((t) => t.name === 'qq_bridge_simulate')
 const status = registered.find((t) => t.name === 'qq_bridge_status')
@@ -166,6 +160,7 @@ check('qq_bridge_send 存在（M2）', !!registered.find((t) => t.name === 'qq_b
 check('qq_bridge_transport 存在（M2）', !!registered.find((t) => t.name === 'qq_bridge_transport'))
 check('qq_bridge_napcat 存在（M5）', !!registered.find((t) => t.name === 'qq_bridge_napcat'))
 check('qq_bridge_sticker 存在（表情包）', !!registered.find((t) => t.name === 'qq_bridge_sticker'))
+check('qq_bridge_send_file 存在（发文件）', !!registered.find((t) => t.name === 'qq_bridge_send_file'))
 
 // ★ 描述缓存命中：登记过的图**不调用多模态**，登记里的 description 直接进正文。
 //   （用户要求：缓存命中就不调多模态 —— 反复出现的图只描述一次。）
@@ -791,21 +786,6 @@ function sawSentText(s) {
   // 复位，别影响后面的块
   resolvedSettings.replyMode = 'marker'
   fire('turn/end', { reason: { kind: 'completed' } })
-
-  // 改 replyMode 会走 settings/updated → 重挂用法说明那条路。
-  // 真挂载需要宿主有 systemPrompt 服务（这里没有），所以只验证这条处理器**不抛错** ——
-  // 它顺带能挡住“usagePromptMounted 从 Set 改成 Map 却漏改某处”这类错。
-  let settingsHandlerOk = true
-  try {
-    resolvedSettings.replyMode = 'tool'
-    handlers['settings/updated']?.('qq-bridge')
-    resolvedSettings.replyMode = 'marker'
-    handlers['settings/updated']?.('qq-bridge')
-  } catch (e) {
-    settingsHandlerOk = false
-    console.log('  settings/updated 抛错：', String(e?.message ?? e))
-  }
-  check('改 replyMode 时 settings/updated 处理器不抛错', settingsHandlerOk)
 }
 
 // ★ 端到端时序回归（哑火第 4 次的成因）：走**真实 handleInbound 路径**注入一条 QQ 消息，
@@ -1045,20 +1025,20 @@ function sawSentText(s) {
   }
   check(
     '唤醒失败用例结束后：targetSessionId 已还原',
-    resolvedSettings.targetSessionId === 'session-smoke' && config.targetSessionId === 'session-smoke',
+    // 0.2.x 只有 config 一个来源；覆盖表里那个值可能被删掉（undefined），此时应回落到 config。
+    (resolvedSettings.targetSessionId ?? 'session-smoke') === 'session-smoke' && config.targetSessionId === 'session-smoke',
     `${resolvedSettings.targetSessionId} / ${config.targetSessionId}`,
   )
 }
 
-// M3：settings Schema 直接生成设置界面上的表单 —— 每个键都必须有说明，否则界面里只剩裸键名
+// 0.2.x：设置表单由宿主按本插件的 Config schema 自动生成 —— 每个键都必须有说明，
+// 否则界面里只剩一个裸键名，用户不知道该怎么填。
 {
-  const reg = registeredSettings[0]
-  check('注册了 settings 命名空间 qq-bridge', registeredSettings.length === 1 && reg?.ns === 'qq-bridge', String(reg?.ns))
-  const dict = reg?.schema?.dict ?? {}
+  const dict = Config?.dict ?? {}
   const keys = Object.keys(dict)
-  check('settings 键数量符合预期（24）', keys.length === 24, `实际 ${keys.length}`)
-  const missing = keys.filter((k) => String(dict[k]?.meta?.description ?? '').trim() === '')
-  check('每个 settings 键都有说明（设置界面里能看懂）', missing.length === 0, missing.join(', '))
+  check('Config 键数量符合预期（28）', keys.length === 28, `实际 ${keys.length}`)
+  const described = keys.filter((k) => String(dict[k]?.meta?.description ?? '').trim() !== '')
+  check('每个 Config 键都有说明（插件配置页里能看懂）', described.length === keys.length, `${described.length}/${keys.length}`)
   // readSettings() 会读到的键必须都在 Schema 里，否则用户在界面上改不到它
   const want = ['targetSessionId', 'nicknames', 'wakeProbability', 'whitelist', 'groupWhitelist', 'replyMode', 'visionModel']
   const absent = want.filter((k) => !keys.includes(k))
@@ -1069,6 +1049,21 @@ function sawSentText(s) {
     String(dict.napcatDataDir?.meta?.default ?? null) === '',
     JSON.stringify(dict.napcatDataDir?.meta?.default),
   )
+  // ⚠️ 0.2.x 的设置页只收**含 volatile 字段**的 schema（`volatileForm()` 为空就整条跳过），
+  // 写回也只允许 volatile 字段。没有这些字段，插件在设置里根本不会出现。
+  const volatileKeys = keys.filter((k) => dict[k]?.meta?.volatile === true)
+  check('Config 有一批 volatile 字段（设置页只收这种 schema）', volatileKeys.length >= 20, `实际 ${volatileKeys.length}`)
+  for (const k of ['nicknames', 'whitelist', 'onebotUrl', 'replyMode', 'targetSessionId']) {
+    check(`可编辑字段 ${k} 是 volatile`, dict[k]?.meta?.volatile === true, String(dict[k]?.meta?.volatile))
+  }
+}
+
+// volatile 字段在运行时是 `{ get() }` 访问器，readSettings 必须解包（否则拿到的是对象）
+{
+  check('configValue：解包 volatile 访问器', configValue({ replyMode: { get: () => 'tool' } }, 'replyMode') === 'tool')
+  check('configValue：普通值原样返回', configValue({ replyMode: 'marker' }, 'replyMode') === 'marker')
+  check('configValue：缺失返回 undefined', configValue({}, 'missing') === undefined)
+  check('configValue：空对象也能问', configValue({ replyMode: { get: () => ['a'] } }, 'replyMode').length === 1)
 }
 
 // ★ 恢复**没开着的**会话时必须带上模型 —— 否则 {{model}} 无值，整轮提示词组装会抛错。
@@ -1105,277 +1100,6 @@ function sawSentText(s) {
     JSON.stringify(lastResumeOptions?.agentOptions ?? null),
   )
   fakeSessionQuery = null
-}
-
-// M3：浏览器半 —— 设置页 → 插件 → 插件配置 里的那张卡片
-{
-  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8'))
-  check('package.json 声明了 dsh.client（platform: web）', pkg?.dsh?.client?.platform === 'web', JSON.stringify(pkg?.dsh?.client))
-  check('声明了 ./client 导出', pkg?.exports?.['./client'] === './client/client.js', String(pkg?.exports?.['./client']))
-
-  const clientPath = fileURLToPath(new URL('./client/client.js', import.meta.url))
-  check('client/client.js 存在', existsSync(clientPath))
-  const src = existsSync(clientPath) ? readFileSync(clientPath, 'utf8') : ''
-  check('bundle 用 __ModuleLoader__.load 包装', src.includes('window.__ModuleLoader__.load'))
-  check('模块 id 与包名一致（否则浏览器取不到这个 bundle）', src.includes(`id: '${pkg.name}'`))
-  check('导出 name = 包名（inspect 里能认出是谁注册的卡片）', src.includes(`exports.name = '${pkg.name}'`))
-  // 卡片按 settings 命名空间派发：key 与宿主注册的 NS 不一致 = 界面上静默什么都不出现
-  check('卡片 key 与宿主 settings 命名空间一致', src.includes(`const NS = '${NS}'`) && src.includes('key: NS'))
-  check('注册进 settings.plugin.item', src.includes("'settings.plugin.item'"))
-  let parses = false
-  try {
-    new vm.Script(src)
-    parses = true
-  } catch (e) {
-    parses = false
-    console.log('  client 语法错误：', String(e.message))
-  }
-  check('client/client.js 语法可解析', parses)
-
-  // M1：卡片要能**撤销文件里的覆盖** —— 只有 set 时，用户从配置页改的值会被设置文件盖住。
-  check('M1：卡片有「撤销覆盖」入口', src.includes('撤销覆盖'))
-  check('M1：卡片的设置源暴露 unset（本机接口与设置域两条路）', src.includes('unset: async (field)') && src.includes('unset: (field)'))
-  check('M1：撤销覆盖的请求体走设置接口的 unset', src.includes('{ unset: [field] }'))
-
-  // 真把 bundle 跑一遍：假 window.__ModuleLoader__ + 假 react + 假 ctx。
-  // 比字符串匹配强得多 —— key 写错在真机上是“不报错、界面静默空白”，
-  // 那种失败只有把注册路径真跑一次才拦得住。
-  {
-    let def
-    const sandbox = { window: { __ModuleLoader__: { load: (d) => { def = d } } }, console }
-    vm.runInNewContext(src, sandbox)
-    check('bundle 被 __ModuleLoader__ 装载', def?.id === pkg.name, String(def?.id))
-
-    const fakeReact = {
-      createElement: (...args) => ({ args }),
-      useCallback: (fn) => fn,
-      useMemo: (fn) => fn(),
-      useState: () => [null, () => {}],
-      useEffect: () => {},
-      useSyncExternalStore: () => undefined,
-    }
-    const mod = def.factory((name) => {
-      if (name === 'react') return fakeReact
-      throw new Error(`require 了非 baseline 模块：${name}`)
-    })
-    check(
-      '浏览器半导出 apply / inject / name',
-      typeof mod.apply === 'function' && Array.isArray(mod.inject) && mod.name === pkg.name,
-    )
-
-    const cards = []
-    const slotInjects = []
-    const fakeCtx = {
-      get: () => undefined,
-      inject: (_deps, cb) => cb(fakeCtx),
-      settingsScope: { bind: () => ({}) },
-      slots: {
-        inject: (name, cb) => {
-          slotInjects.push(name)
-          return cb()
-        },
-        register: (options, cell) => {
-          cards.push({ options, cell })
-          return () => {}
-        },
-      },
-    }
-    mod.apply(fakeCtx)
-    // ★ 两版 DSH 都要能显示：0.1.5-rc.3 的挂载点是 settings.plugin.item，
-    //   0.2.0 改成了 settings.plugins.tab（插件自己是一个 tab）。
-    //   真的 slots.inject 只在那个 slot 存在时才跑 factory，所以两个都注入是安全的。
-    check(
-      '同时向新旧两个 slot 注入（兼容 0.1.5-rc.3 与 0.2.0）',
-      slotInjects.includes('settings.plugin.item') && slotInjects.includes('settings.plugins.tab'),
-      JSON.stringify(slotInjects),
-    )
-    check('两个 slot 各自的卡片都注册了', cards.length === 2, String(cards.length))
-    const oldCard = cards.find((c) => c.options.name === 'settings.plugin.item')
-    const newCard = cards.find((c) => c.options.name === 'settings.plugins.tab')
-    check(
-      '0.1.5-rc.3 的卡片：key 必须等于宿主 settings 命名空间',
-      oldCard?.options?.key === NS,
-      JSON.stringify(oldCard?.options),
-    )
-    check(
-      '0.2.0 的 tab：id / order / label 齐全',
-      newCard?.options?.id === NS &&
-        typeof newCard?.options?.order === 'number' &&
-        typeof newCard?.options?.label === 'function' &&
-        String(newCard.options.label()).length > 0,
-      JSON.stringify(newCard?.options),
-    )
-    check('卡片渲染函数可调用', cards.every((c) => typeof c.cell === 'function' && Boolean(c.cell())))
-
-    // ★ 第三个变化轴（2026-10-01 桌面端真机）：**可写设置域的 key 也换了**。
-    //   0.1.5 用 settings 命名空间 `qq-bridge`；0.2.0 用 profile entry id `include:qq-bridge`
-    //   （宿主 Config 投影出来的是后者）。只绑前者 → 0.2.0 上永远 unavailable，
-    //   用户看到“这个部署没有为 qq-bridge 提供可写的设置服务”。
-    {
-      const bindSettings = mod.__test?.bindSettings
-      check('bindSettings 已导出（便于测两代 key）', typeof bindSettings === 'function')
-      if (typeof bindSettings === 'function') {
-        const serviceReadyFor = (readyNs) => ({
-          bind: ({ namespace }) => ({
-            getSnapshot: () => ({
-              status: namespace === readyNs ? 'ready' : 'unavailable',
-              value: { nicknames: ['x'] },
-            }),
-            subscribe: () => () => {},
-            set: async () => {},
-          }),
-        })
-        const legacy = bindSettings(serviceReadyFor('qq-bridge'))
-        check(
-          '老宿主：绑 qq-bridge 拿到 ready',
-          legacy.getSnapshot().status === 'ready',
-          JSON.stringify(legacy.namespaces),
-        )
-        const modern = bindSettings(serviceReadyFor('include:qq-bridge'))
-        check(
-          '0.2.0：自动改用 include:qq-bridge（entry id）',
-          modern.getSnapshot().status === 'ready',
-          JSON.stringify(modern.namespaces),
-        )
-        const none = bindSettings({ bind: () => ({}) })
-        check('两代都拿不到时不炸、如实报 unavailable', none.getSnapshot().status === 'unavailable')
-        check(
-          '诊断信息列出试过的 key 与各自状态（真机排障用）',
-          typeof none.detail === 'function' && none.detail().includes('qq-bridge=unavailable'),
-          typeof none.detail === 'function' ? none.detail() : 'no detail',
-        )
-
-        // ★ 0.2.0 的兜底：scope 全不可用 → 走宿主自己挂的本机接口（fetch 打桩验证）。
-        {
-          const calls = []
-          sandbox.fetch = async (url, init) => {
-            calls.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body })
-            const values = { nicknames: init?.method === 'POST' ? ['y'] : ['x'] }
-            return { ok: true, status: 200, json: async () => ({ ok: true, values, overridden: ['nicknames'] }) }
-          }
-          const apiScope = bindSettings({
-            bind: () => ({
-              getSnapshot: () => ({ status: 'unavailable' }),
-              subscribe: () => () => {},
-              set: async () => {},
-            }),
-          })
-          check('诊断里同时报 scope 与接口状态', String(apiScope.detail()).includes('本机接口='), apiScope.detail())
-          check('scope 全不可用时先报 loading（并已在拉接口）', apiScope.getSnapshot().status === 'loading')
-          await new Promise((resolve) => setTimeout(resolve, 0))
-          const ready = apiScope.getSnapshot()
-          check(
-            '接口返回后 snapshot=ready，且带 value/user/writable（卡片不用改）',
-            ready.status === 'ready' &&
-              ready.writable === true &&
-              ready.value?.nicknames?.[0] === 'x' &&
-              ready.user?.nicknames === true,
-            JSON.stringify(ready),
-          )
-          check('via() 报 api', apiScope.via() === 'api')
-          await apiScope.set('nicknames', ['y'])
-          check(
-            'set 走 POST 到 /api/qq-bridge/settings',
-            calls.some((c) => c.method === 'POST' && c.url.includes('/api/qq-bridge/settings')),
-            JSON.stringify(calls),
-          )
-          // M1：卡片的“撤销覆盖”必须真的把 unset 发给设置接口。
-          await apiScope.unset('nicknames')
-          const unsetCall = calls[calls.length - 1]
-          check(
-            'M1：卡片侧的 unset 发 { unset: ["nicknames"] } 到设置接口',
-            unsetCall?.method === 'POST' &&
-              unsetCall.url.includes('/api/qq-bridge/settings') &&
-              String(unsetCall.body) === JSON.stringify({ unset: ['nicknames'] }),
-            JSON.stringify(unsetCall),
-          )
-          check(
-            '接口不可用（没有 fetch）时如实报 unavailable，不炸',
-            (() => {
-              const saved = sandbox.fetch
-              delete sandbox.fetch
-              const noFetch = bindSettings({ bind: () => ({ getSnapshot: () => ({ status: 'unavailable' }) }) })
-              noFetch.getSnapshot()
-              const snap = noFetch.getSnapshot()
-              sandbox.fetch = saved
-              return snap.status === 'unavailable' || snap.status === 'loading'
-            })(),
-          )
-        }
-
-
-        check('set 在没有可写源时明确抛错', (() => {
-          try {
-            none.set('nicknames', ['a'])
-            return false
-          } catch {
-            return true
-          }
-        })())
-      }
-    }
-
-    // ★ 第二个变化轴：**服务门也换了名字**。0.1.5-rc.3 是 settingsScope，0.2.0 是 webUiSettings。
-    //   只 inject 旧的那个，0.2.0 上回调永远不跑（用户 2026-10-01 抓出来的）。
-    {
-      const cards2 = []
-      const fakeCtx2 = {
-        get: () => undefined,
-        inject: (_deps, cb) => cb(fakeCtx2),
-        // 只给新服务名，没有 settingsScope —— 模拟 0.2.0（web-all 0.4.x）
-        webUiSettings: { bind: () => ({}) },
-        slots: {
-          inject: (_name, cb) => cb(),
-          register: (options, cell) => {
-            cards2.push({ options, cell })
-            return () => {}
-          },
-        },
-      }
-      mod.apply(fakeCtx2)
-      check('只有 webUiSettings 时也能注册（0.2.0 的服务名）', cards2.length === 2, String(cards2.length))
-      check(
-        '两个服务都在时只注册一次（不重复挂卡片）',
-        cards.length === 2 && cards2.length === 2,
-        `旧 ctx=${cards.length} 新 ctx=${cards2.length}`,
-      )
-    }
-
-    // ★ 卡片必须覆盖**每一个** settings 键 —— 用户报的“设置里配不了 visionModel”就是这个：
-    // 它在 Schema 里有、卡片 FIELDS 里却没做输入框 → 用户根本改不到。这条断言专防它。
-    {
-      const cardKeys = (mod.__test?.fields ?? []).map((x) => x.key)
-      const schemaKeys = Object.keys(registeredSettings[0]?.schema?.dict ?? {})
-      const notOnCard = schemaKeys.filter((k) => !cardKeys.includes(k))
-      check('每个 settings 键在卡片上都有输入框', notOnCard.length === 0, `缺：${notOnCard.join(', ')}（卡片共 ${cardKeys.length} 项）`)
-      check('卡片上的键都真实存在于 Schema（没写错名字）', cardKeys.every((k) => schemaKeys.includes(k)), cardKeys.filter((k) => !schemaKeys.includes(k)).join(', '))
-    }
-
-    // 会话下拉的筛选规则（用户报的 bug：归档会话也混在下拉里）
-    const so = mod.__test?.sessionOptions
-    check('导出 sessionOptions 供离线测试', typeof so === 'function')
-    const list = {
-      ids: ['s1', 's2', 's3'],
-      byId: { s1: { displayTitle: '甲' }, s2: { displayTitle: '乙', running: true }, s3: { displayTitle: '丙' } },
-    }
-    const opts = so(list, 's1', ['s3'])
-    check('第一项是「不驱动任何会话」', opts[0]?.value === '', JSON.stringify(opts[0]))
-    check('归档的会话不出现在下拉里', !opts.some((o) => o.value === 's3'), JSON.stringify(opts.map((o) => o.value)))
-    check('运行中的会话有标注', String(opts.find((o) => o.value === 's2')?.label ?? '').includes('运行中'))
-    const keep = so(list, 's3', ['s3'])
-    check(
-      '当前选中的恰好是归档会话时仍保留（标「已归档」，否则一保存就清空配置）',
-      keep.some((o) => o.value === 's3' && String(o.label).includes('已归档')),
-      JSON.stringify(keep),
-    )
-    const missing = so(list, 'gone', [])
-    check('不在列表里的当前值保留为兜底项', missing.some((o) => o.value === 'gone'), JSON.stringify(missing))
-    check('没有归档集时不会误删（fail-open）', so(list, 's1', undefined).length === 4)
-  }
-
-  // status 要能回答“浏览器半到底装上没有”—— 界面里不显示时全靠这一条排障
-  const st = JSON.parse(await status.execute({}))
-  check('qq_bridge_status 报告浏览器半状态', st.clientHalf && typeof st.clientHalf === 'object', JSON.stringify(st.clientHalf))
 }
 
 // 商城详情页截图：仓库根目录的 screenshots.json（路径相对于它自己，1–8 张）
@@ -1448,352 +1172,6 @@ function sawSentText(s) {
   check('兼容 group_poke / friend_poke 写法', !!mapOneBotNotice({ post_type: 'notice', notice_type: 'group_poke', user_id: '1', target_id: me, group_id: 2 }, me))
 }
 
-// 回归（2026-10-01 桌面端真机）：DSH 0.2.0 的 settings 服务**没有 register/get**（#677），
-// 老代码在里面无条件调 register → apply() 抛错 → **fiber failed**；客户端半却照样进 boot graph，
-// 现象是“设置页有 tab、卡片说没有可写设置服务”。这几条断言专防它回来。
-{
-  check('hasLegacySettings：认得出老模型', hasLegacySettings({ register: () => {}, get: () => ({}) }) === true)
-  check(
-    'hasLegacySettings：0.2.0（只有 describe/update）判为新模型',
-    hasLegacySettings({ describe: () => [], update: async () => {} }) === false,
-  )
-  check('hasLegacySettings：没有服务也判新模型（不炸）', hasLegacySettings(undefined) === false)
-  check('0.1.5 注入 source 用老的 plugin 包装', injectedMessageSource(true).kind === 'plugin')
-  check(
-    '0.2.0 注入 source 用 producer-owned（plugin:包名）',
-    injectedMessageSource(false).kind === 'plugin:dsh-qq-bridge',
-    JSON.stringify(injectedMessageSource(false)),
-  )
-  check('0.2.0 的 source.kind 不是已废弃的 plugin', injectedMessageSource(false).kind !== 'plugin')
-
-  const before = registeredSettings.length
-  const newModelCtx = {
-    ...ctx,
-    settings: { describe: () => [], update: async () => {}, configure: () => () => {} },
-  }
-  let threw = null
-  try {
-    apply(newModelCtx, config)
-  } catch (error) {
-    threw = error
-  }
-  check('0.2.0 的 settings（无 register/get）上 apply 不抛错', threw === null, String(threw))
-  check(
-    '0.2.0 上不再调用 settings.register（这是 fiber failed 的直接原因）',
-    registeredSettings.length === before,
-    `多调了 ${registeredSettings.length - before} 次`,
-  )
-}
-
-// 0.2.0 的设置接口：宿主 settings 桥拿不到可写域时的数据源
-// （范本：@linxin666/dsh-client-ui-skin-center 的 /api/skin-center/...）。
-// 只有**非 legacy**（0.2.0 形态）的宿主才走设置文件那条路，所以要单独 mount 一个假 ctx。
-{
-  const apiRoutes = []
-  const apiCtx = {
-    ...ctx,
-    settings: { describe: () => [], update: async () => {}, configure: () => () => {} }, // 非 legacy
-    webServer: { register: (route) => { apiRoutes.push(route); return () => {} } },
-  }
-  apiCtx.inject = (_deps, cb) => cb(apiCtx)
-  apply(apiCtx, config)
-
-  const route = apiRoutes.find((r) => r.path === '/api/qq-bridge/settings')
-  check('非 legacy 宿主：挂上 /api/qq-bridge/settings（exact）', route?.kind === 'exact' && typeof route.handler === 'function')
-
-  const makeRes = () => {
-    const out = { status: 0, body: '' }
-    return { out, writeHead: (status) => { out.status = status }, end: (body) => { out.body = String(body ?? '') } }
-  }
-  // S1 之后**带请求体**的 POST 必须声明 JSON：默认带上 content-type 与 content-length，
-  // 测“不带 content-type”时显式给 `contentType: null`（content-length 仍然 > 0 = 有体）。
-  const req = (method, { addr = '127.0.0.1', body, headers = {}, contentType } = {}) => {
-    const ct = contentType === undefined ? (method === 'POST' ? 'application/json' : null) : contentType
-    const raw = body === undefined ? null : JSON.stringify(body)
-    return {
-      method,
-      url: '/api/qq-bridge/settings',
-      socket: { remoteAddress: addr },
-      headers: {
-        ...(ct ? { 'content-type': ct } : {}),
-        ...(raw === null ? {} : { 'content-length': String(Buffer.byteLength(raw)) }),
-        ...headers,
-      },
-      async *[Symbol.asyncIterator]() {
-        if (raw !== null) yield Buffer.from(raw)
-      },
-    }
-  }
-
-  if (route) {
-    const res1 = makeRes()
-    await route.handler(req('GET'), res1)
-    const got = JSON.parse(res1.out.body)
-    check(
-      'GET 200：返回生效值（含 config 回落）',
-      res1.out.status === 200 && got.ok === true && got.values?.targetSessionId === 'session-smoke',
-      res1.out.body.slice(0, 120),
-    )
-
-    const res2 = makeRes()
-    await route.handler(req('GET', { addr: '10.0.0.9' }), res2)
-    check('非本机请求 403（接口能改设置，绝不能外露）', res2.out.status === 403, String(res2.out.status))
-
-    const res3 = makeRes()
-    await route.handler(req('POST', { body: { set: { nicknames: ['a', 'b'], wakeProbability: 0.5 } } }), res3)
-    const wrote = JSON.parse(res3.out.body)
-    check(
-      'POST 写进设置文件并立即生效',
-      res3.out.status === 200 &&
-        wrote.ok === true &&
-        wrote.values?.wakeProbability === 0.5 &&
-        JSON.stringify(wrote.values?.nicknames) === '["a","b"]',
-      res3.out.body.slice(0, 160),
-    )
-    check('overridden 列出被用户显式设过的键（卡片据此标「已覆盖」）', Array.isArray(wrote.overridden) && wrote.overridden.includes('nicknames'))
-
-    const res4 = makeRes()
-    await route.handler(req('POST', { body: { set: { notAKnownKey: 1 } } }), res4)
-    const unknown = JSON.parse(res4.out.body)
-    check('白名单外的键不会被写进去', unknown.overridden?.includes('notAKnownKey') !== true, JSON.stringify(unknown.overridden))
-
-    const res5 = makeRes()
-    await route.handler(req('POST', { body: { set: { wakeProbability: 'abc' } } }), res5)
-    check('非法值被 schema 拦下（400）', res5.out.status === 400, `${res5.out.status} ${res5.out.body.slice(0, 80)}`)
-
-    const res6 = makeRes()
-    await route.handler(req('POST', { body: { unset: ['nicknames'] } }), res6)
-    const cleared = JSON.parse(res6.out.body)
-    check(
-      'unset 能清掉覆盖（回落到 config）',
-      res6.out.status === 200 && JSON.stringify(cleared.values?.nicknames) === JSON.stringify(config.nicknames),
-      res6.out.body.slice(0, 160),
-    )
-    check('读到的 overridden 已不含被清掉的键', cleared.overridden?.includes('nicknames') !== true, JSON.stringify(cleared.overridden))
-
-    // ★ M1：撤销覆盖（unset）往返 —— 文件里的覆盖清掉后，该键回落到 composition config 的值。
-    {
-      const resSet = makeRes()
-      await route.handler(req('POST', { body: { set: { wakeProbability: 0.42 } } }), resSet)
-      const resGetCovered = makeRes()
-      await route.handler(req('GET'), resGetCovered)
-      const covered = JSON.parse(resGetCovered.out.body)
-      check(
-        'M1：文件覆盖生效（GET 读到覆盖值 + overridden 列出该键）',
-        covered.values?.wakeProbability === 0.42 && covered.overridden?.includes('wakeProbability'),
-        resGetCovered.out.body.slice(0, 160),
-      )
-
-      const resUnset = makeRes()
-      await route.handler(req('POST', { body: { unset: ['wakeProbability'] } }), resUnset)
-      const resGetFallen = makeRes()
-      await route.handler(req('GET'), resGetFallen)
-      const fallen = JSON.parse(resGetFallen.out.body)
-      check(
-        'M1：撤销覆盖后回落到 composition config 的值',
-        resUnset.out.status === 200 &&
-          fallen.values?.wakeProbability === config.wakeProbability &&
-          fallen.overridden?.includes('wakeProbability') !== true,
-        resGetFallen.out.body.slice(0, 160),
-      )
-    }
-
-    // ── S1：本机接口的准入判定（对端地址 + 来源 + POST 的 content-type）────────
-    // 威胁模型：用户浏览器里的任意网页都能用无预检的 fetch 打到 127.0.0.1；
-    // 响应读不到，但改设置 / 启动 NapCat 这类副作用照发生。
-    const settingsFilePath = join(dirname(statePath), 'qq-bridge-settings.json')
-    const fileValues = () => {
-      try {
-        return JSON.parse(readFileSync(settingsFilePath, 'utf8')).values ?? {}
-      } catch {
-        return {}
-      }
-    }
-    const errOf = (res) => {
-      try {
-        return String(JSON.parse(res.out.body).error ?? '')
-      } catch {
-        return ''
-      }
-    }
-    const beforeS1 = fileValues()
-    try {
-      // ① POST 带站外 Origin → 403，且设置一个字都没写进去。
-      const resEvil = makeRes()
-      await route.handler(
-        req('POST', { headers: { origin: 'https://evil.example' }, body: { set: { wakeProbability: 0.99 } } }),
-        resEvil,
-      )
-      check('S1：POST 带站外 Origin → 403', resEvil.out.status === 403, `${resEvil.out.status} ${resEvil.out.body.slice(0, 80)}`)
-      check(
-        'S1：站外 Origin 的 POST 没有改动设置',
-        JSON.stringify(fileValues()) === JSON.stringify(beforeS1),
-        JSON.stringify(fileValues()),
-      )
-      check(
-        'S1：403 的文案是中文且点出来源',
-        /[\u4e00-\u9fa5]/.test(errOf(resEvil)) && errOf(resEvil).includes('evil.example'),
-        errOf(resEvil),
-      )
-
-      // ② GET 带站外 Origin → 403（读接口同样不对外）。
-      const resGetEvil = makeRes()
-      await route.handler(req('GET', { headers: { origin: 'https://evil.example' } }), resGetEvil)
-      check('S1：GET 带站外 Origin → 403', resGetEvil.out.status === 403, `${resGetEvil.out.status} ${errOf(resGetEvil)}`)
-
-      // ③ 没有 Origin、只有站外 Referer → 同样拒绝（Referer 是兜底判据）。
-      const resRef = makeRes()
-      await route.handler(req('GET', { headers: { referer: 'https://evil.example/page' } }), resRef)
-      check('S1：没有 Origin、只有站外 Referer 的 GET → 403', resRef.out.status === 403, `${resRef.out.status} ${errOf(resRef)}`)
-
-      // ④ 卡片同源：Origin 是本机（端口不限）→ 通过。localhost 与 ::1 同样算本机。
-      const resCard = makeRes()
-      await route.handler(
-        req('POST', { headers: { origin: 'http://127.0.0.1:3080' }, body: { set: { wakeProbability: 0.25 } } }),
-        resCard,
-      )
-      check('S1：POST 带本机 Origin（卡片同源）→ 通过', resCard.out.status === 200, `${resCard.out.status} ${errOf(resCard)}`)
-      check('S1：本机 Origin 的 POST 真的写进去了', fileValues().wakeProbability === 0.25, JSON.stringify(fileValues()))
-      for (const origin of ['http://localhost:3080', 'http://[::1]:3080']) {
-        const resLoop = makeRes()
-        await route.handler(req('POST', { headers: { origin }, body: { set: { wakeProbability: 0.25 } } }), resLoop)
-        check(`S1：Origin=${origin} 也算本机 → 通过`, resLoop.out.status === 200, `${resLoop.out.status} ${errOf(resLoop)}`)
-      }
-
-      // ⑤ 带请求体的 POST：不声明 content-type 或声明非 JSON → 拒绝；声明 JSON → 通过。
-      //    前提写清楚：`body` 非空时夹具自动带 `content-length > 0`，服务端据此认定“有体”。
-      const resNoCt = makeRes()
-      await route.handler(req('POST', { contentType: null, body: { set: { wakeProbability: 0.3 } } }), resNoCt)
-      check(
-        'S1：带体 POST 不带 content-type → 拒绝',
-        resNoCt.out.status === 403,
-        `${resNoCt.out.status} ${errOf(resNoCt)}`,
-      )
-      check('S1：拒绝文案指出只接受 application/json', errOf(resNoCt).includes('application/json'), errOf(resNoCt))
-      const resTextPlain = makeRes()
-      await route.handler(req('POST', { contentType: 'text/plain', body: { set: { wakeProbability: 0.3 } } }), resTextPlain)
-      check(
-        'S1：带体 POST 用 text/plain（无预检的简单请求）→ 拒绝',
-        resTextPlain.out.status === 403,
-        `${resTextPlain.out.status} ${errOf(resTextPlain)}`,
-      )
-      const resJsonCt = makeRes()
-      await route.handler(req('POST', { body: { set: { wakeProbability: 0.3 } } }), resJsonCt)
-      check('S1：带体 POST 声明 application/json → 通过', resJsonCt.out.status === 200, `${resJsonCt.out.status} ${errOf(resJsonCt)}`)
-
-      // ⑤′ 空体 POST 不要求 content-type（旧 bundle 的卡片与命令行工具都走这条路）。
-      const resEmptyBody = makeRes()
-      await route.handler(
-        {
-          method: 'POST',
-          url: '/api/qq-bridge/settings',
-          socket: { remoteAddress: '127.0.0.1' },
-          headers: {},
-          async *[Symbol.asyncIterator]() {},
-        },
-        resEmptyBody,
-      )
-      check(
-        'S1：空体 POST 不带 content-type → 放行到业务层（缺 set/unset 的 400，而不是 403）',
-        resEmptyBody.out.status === 400 && errOf(resEmptyBody).includes('set'),
-        `${resEmptyBody.out.status} ${errOf(resEmptyBody)}`,
-      )
-      // 分块请求（transfer-encoding）同样按“有体”处理：没有 JSON content-type → 拒绝。
-      const resChunked = makeRes()
-      await route.handler(
-        {
-          method: 'POST',
-          url: '/api/qq-bridge/settings',
-          socket: { remoteAddress: '127.0.0.1' },
-          headers: { 'transfer-encoding': 'chunked' },
-          async *[Symbol.asyncIterator]() {},
-        },
-        resChunked,
-      )
-      check(
-        'S1：带 transfer-encoding（按有体处理）且无 JSON content-type → 拒绝',
-        resChunked.out.status === 403,
-        `${resChunked.out.status} ${errOf(resChunked)}`,
-      )
-
-      // 安全底线：放宽 content-type 之后，空体的**跨站** POST 仍必须被来源判定挡住。
-      const beforeEmptyEvil = fileValues()
-      const resEmptyEvil = makeRes()
-      await route.handler(
-        {
-          method: 'POST',
-          url: '/api/qq-bridge/settings',
-          socket: { remoteAddress: '127.0.0.1' },
-          headers: { origin: 'https://evil.example' },
-          async *[Symbol.asyncIterator]() {},
-        },
-        resEmptyEvil,
-      )
-      check(
-        'S1：空体 + 站外 Origin 的 POST → 仍然 403（放宽 content-type 的安全底线）',
-        resEmptyEvil.out.status === 403,
-        `${resEmptyEvil.out.status} ${errOf(resEmptyEvil)}`,
-      )
-      check(
-        'S1：空体跨站 POST 前后，设置文件逐字节相同',
-        JSON.stringify(fileValues()) === JSON.stringify(beforeEmptyEvil),
-        JSON.stringify({ before: beforeEmptyEvil, after: fileValues() }),
-      )
-
-      // ⑥ 命令行场景：既无 Origin 也无 Referer，带 JSON content-type → 通过。
-      const resCli = makeRes()
-      await route.handler(req('POST', { body: { set: { wakeProbability: 0.35 } } }), resCli)
-      check('S1：无 Origin 无 Referer 的命令行 POST → 通过', resCli.out.status === 200, `${resCli.out.status} ${errOf(resCli)}`)
-
-      // ⑦ 对端不是回环地址 → 仍然拒绝（回归）。
-      const resRemote = makeRes()
-      await route.handler(req('POST', { addr: '10.0.0.9', body: { set: { wakeProbability: 0.4 } } }), resRemote)
-      check('S1：对端非回环地址的 POST → 403（回归）', resRemote.out.status === 403, `${resRemote.out.status} ${errOf(resRemote)}`)
-      check('S1：对端非回环的文案说明只接受本机请求', errOf(resRemote).includes('本机'), errOf(resRemote))
-
-      // ⑧ 其余报错码也要说清发生了什么（用户看得懂才有下一步）。
-      const resBadJson = makeRes()
-      await route.handler(
-        {
-          method: 'POST',
-          url: '/api/qq-bridge/settings',
-          socket: { remoteAddress: '127.0.0.1' },
-          headers: { 'content-type': 'application/json' },
-          async *[Symbol.asyncIterator]() {
-            yield Buffer.from('{ 不是 JSON')
-          },
-        },
-        resBadJson,
-      )
-      check(
-        'S1：请求体不是合法 JSON → 400 且文案是中文',
-        resBadJson.out.status === 400 && /[\u4e00-\u9fa5]/.test(errOf(resBadJson)),
-        `${resBadJson.out.status} ${errOf(resBadJson)}`,
-      )
-
-      const resNoSet = makeRes()
-      await route.handler(req('POST', { body: {} }), resNoSet)
-      check(
-        'S1：缺少 set / unset → 400 且文案点出 set',
-        resNoSet.out.status === 400 && errOf(resNoSet).includes('set'),
-        `${resNoSet.out.status} ${errOf(resNoSet)}`,
-      )
-
-      const resMethod = makeRes()
-      await route.handler(req('DELETE'), resMethod)
-      check(
-        'S1：既不是 GET 也不是 POST → 405 且文案是中文',
-        resMethod.out.status === 405 && /[\u4e00-\u9fa5]/.test(errOf(resMethod)),
-        `${resMethod.out.status} ${errOf(resMethod)}`,
-      )
-    } finally {
-      // S1 用例写进去的覆盖必须清掉，别留给后面的用例。
-      const resClean = makeRes()
-      await route.handler(req('POST', { body: { unset: ['wakeProbability'] } }), resClean)
-    }
-  }
-}
-
 // M6：卡片上的三个操作按钮 —— 宿主接口。造一份真的 webui.json，直接调路由处理函数。
 {
   const installDir = mkdtempSync(join(tmpdir(), 'qq-bridge-webui-'))
@@ -1804,215 +1182,18 @@ function sawSentText(s) {
     'utf8',
   )
 
-  const routes = []
-  // 非 legacy（0.2.0 形态）宿主：设置从自己的文件读，napcatInstallDir 从 config 回落。
+  // 0.2.x：没有自建 HTTP 接口，NapCat 的一切都走 qq_bridge_napcat 工具。
+  // 这里单独 apply 一次，只为让 napcatInstallDir 指向这个临时目录。
   const napcatCtx = {
     ...ctx,
-    settings: { describe: () => [], update: async () => {}, configure: () => () => {} },
-    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    settings: { configure: () => () => {} },
   }
   napcatCtx.inject = (_deps, cb) => cb(napcatCtx)
-  // statePath 单独一个：设置文件也跟着落在另一个路径，napcatInstallDir 必定从 config 回落。
   apply(napcatCtx, {
     ...config,
     statePath: process.env.TEMP + '/qq-bridge-smoke-buttons.json',
     napcatInstallDir: installDir,
   })
-
-  const handlerFor = (path) => routes.find((r) => r.path === path)?.handler
-  const makeRes = () => {
-    const out = { status: 0, body: '' }
-    return { out, writeHead: (status) => { out.status = status }, end: (body) => { out.body = String(body ?? '') } }
-  }
-  // S1：NapCat 的三个动作没有请求体 —— 默认不带 content-length（= 空体，不要求 content-type）。
-  // 要造“有体”的场景时显式给 `contentLength`（服务端只看这个判有没有体）。
-  const req = (method, { addr = '127.0.0.1', url = '', headers = {}, contentType, contentLength } = {}) => {
-    const ct = contentType === undefined ? (method === 'POST' ? 'application/json' : null) : contentType
-    return {
-      method,
-      url,
-      socket: { remoteAddress: addr },
-      headers: {
-        ...(ct ? { 'content-type': ct } : {}),
-        ...(contentLength === undefined ? {} : { 'content-length': String(contentLength) }),
-        ...headers,
-      },
-      async *[Symbol.asyncIterator]() {},
-    }
-  }
-  const errOf = (res) => {
-    try {
-      return String(JSON.parse(res.out.body).error ?? '')
-    } catch {
-      return ''
-    }
-  }
-
-  const napcatGet = handlerFor('/api/qq-bridge/napcat')
-  const res1 = makeRes()
-  await napcatGet(req('GET', { url: '/api/qq-bridge/napcat' }), res1)
-  const got = JSON.parse(res1.out.body)
-  check(
-    'GET /napcat：读到 webui.json，URL 带 token，端口与 hasToken 都对',
-    res1.out.status === 200 &&
-      got.ok === true &&
-      got.configFound === true &&
-      got.port === 6099 &&
-      got.hasToken === true &&
-      String(got.webuiUrl).includes('token=tok123'),
-    res1.out.body.slice(0, 160),
-  )
-  check(
-    'GET /napcat：installed 按同一个 installDir 判定（空目录 = false）',
-    got.installed === false,
-    String(got.installed),
-  )
-  check(
-    'GET /napcat：running / startedByPlugin 都是布尔量',
-    typeof got.running === 'boolean' && typeof got.startedByPlugin === 'boolean',
-    JSON.stringify({ running: got.running, startedByPlugin: got.startedByPlugin }),
-  )
-  check(
-    'GET /napcat：测试环境没连 OneBot WS、也没启动过 → running=false',
-    got.running === false && got.startedByPlugin === false,
-    JSON.stringify({ running: got.running, startedByPlugin: got.startedByPlugin }),
-  )
-
-  const res2 = makeRes()
-  await napcatGet(req('GET', { addr: '10.0.0.9', url: '/api/qq-bridge/napcat' }), res2)
-  check('GET /napcat：非本机请求 403', res2.out.status === 403, String(res2.out.status))
-
-  const napcatLaunchRoute = handlerFor('/api/qq-bridge/napcat/launch')
-  const res3 = makeRes()
-  await napcatLaunchRoute(req('POST', { addr: '10.0.0.9', url: '/api/qq-bridge/napcat/launch' }), res3)
-  check('POST /napcat/launch：非本机请求 403', res3.out.status === 403, String(res3.out.status))
-
-  // ── S1：三个 NapCat 路由走同一道准入闸门 ─────────────────────────────────
-  // 这组接口能启动进程、打开文件管理器 —— 站外页面一律挡住，且**不能走到动作**。
-  const resEvilOrigin = makeRes()
-  await napcatLaunchRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/launch', headers: { origin: 'https://evil.example' } }),
-    resEvilOrigin,
-  )
-  check('S1：POST /napcat/launch 带站外 Origin → 403', resEvilOrigin.out.status === 403, `${resEvilOrigin.out.status} ${errOf(resEvilOrigin)}`)
-  check('S1：POST /napcat/launch 的拒绝文案是中文', /[\u4e00-\u9fa5]/.test(errOf(resEvilOrigin)), errOf(resEvilOrigin))
-
-  const resNapcatGet = makeRes()
-  await napcatGet(req('GET', { url: '/api/qq-bridge/napcat', headers: { origin: 'https://evil.example' } }), resNapcatGet)
-  check('S1：GET /napcat 带站外 Origin → 403', resNapcatGet.out.status === 403, `${resNapcatGet.out.status} ${errOf(resNapcatGet)}`)
-
-  // /reveal 的**通过**路径会真的调 explorer / open —— 这里只测拒绝路径，
-  // 否则测试机上的文件管理器会被弹出来。
-  const napcatRevealRoute = handlerFor('/api/qq-bridge/napcat/reveal')
-  const resRevealEvil = makeRes()
-  await napcatRevealRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/reveal', headers: { origin: 'https://evil.example' } }),
-    resRevealEvil,
-  )
-  check('S1：POST /napcat/reveal 带站外 Origin → 403（没走到动作）', resRevealEvil.out.status === 403, `${resRevealEvil.out.status} ${errOf(resRevealEvil)}`)
-
-  // content-type 只在**带请求体**时要求 JSON。三个动作本身没有体，
-  // 所以空体 POST 放行到动作层 —— 但来源判定照样生效（见上面的 403 用例）。
-  const resNoCt = makeRes()
-  await napcatLaunchRoute(req('POST', { url: '/api/qq-bridge/napcat/launch', contentType: null }), resNoCt)
-  let emptyBody = null
-  try {
-    emptyBody = JSON.parse(resNoCt.out.body)
-  } catch {
-    emptyBody = null
-  }
-  check(
-    'S1：POST /napcat/launch 空体 + 不带 content-type → 放行到动作层',
-    resNoCt.out.status === 200 && typeof emptyBody?.ok === 'boolean',
-    `${resNoCt.out.status} ${resNoCt.out.body.slice(0, 120)}`,
-  )
-
-  // 空体 + 站外 Origin → 仍然 403：这是放宽 content-type 之后的安全底线。
-  const resEmptyEvil = makeRes()
-  await napcatLaunchRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/launch', contentType: null, headers: { origin: 'https://evil.example' } }),
-    resEmptyEvil,
-  )
-  check(
-    'S1：空体 + 站外 Origin 的 POST /napcat/launch → 仍然 403',
-    resEmptyEvil.out.status === 403,
-    `${resEmptyEvil.out.status} ${errOf(resEmptyEvil)}`,
-  )
-
-  // 带请求体时：text/plain（跨站无预检时唯一可用的那类）→ 403；application/json → 放行。
-  const resBodyText = makeRes()
-  await napcatLaunchRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/launch', contentType: 'text/plain', contentLength: 11 }),
-    resBodyText,
-  )
-  check(
-    'S1：带体 + text/plain 的 POST /napcat/launch → 403',
-    resBodyText.out.status === 403,
-    `${resBodyText.out.status} ${errOf(resBodyText)}`,
-  )
-  const resBodyJson = makeRes()
-  await napcatLaunchRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/launch', contentLength: 11 }),
-    resBodyJson,
-  )
-  let bodyJson = null
-  try {
-    bodyJson = JSON.parse(resBodyJson.out.body)
-  } catch {
-    bodyJson = null
-  }
-  check(
-    'S1：带体 + application/json 的 POST /napcat/launch → 放行到动作层',
-    resBodyJson.out.status === 200 && typeof bodyJson?.ok === 'boolean',
-    `${resBodyJson.out.status} ${resBodyJson.out.body.slice(0, 120)}`,
-  )
-
-  // 卡片同源 + JSON content-type → 放行到动作层（这台机器没装 NapCat，动作本身 ok:false）。
-  const resLaunchOk = makeRes()
-  await napcatLaunchRoute(
-    req('POST', { url: '/api/qq-bridge/napcat/launch', headers: { origin: 'http://127.0.0.1:3080' } }),
-    resLaunchOk,
-  )
-  let launchBody = null
-  try {
-    launchBody = JSON.parse(resLaunchOk.out.body)
-  } catch {
-    launchBody = null
-  }
-  check(
-    'S1：POST /napcat/launch 带本机 Origin + JSON → 放行到动作层（不是 403）',
-    resLaunchOk.out.status === 200 && typeof launchBody?.ok === 'boolean',
-    `${resLaunchOk.out.status} ${resLaunchOk.out.body.slice(0, 120)}`,
-  )
-
-  const resMethodMiss = makeRes()
-  await napcatLaunchRoute(req('GET', { url: '/api/qq-bridge/napcat/launch' }), resMethodMiss)
-  check(
-    'S1：方法与路由不符 → 405 且文案是中文',
-    resMethodMiss.out.status === 405 && /[\u4e00-\u9fa5]/.test(errOf(resMethodMiss)),
-    `${resMethodMiss.out.status} ${errOf(resMethodMiss)}`,
-  )
-
-  // launch / reveal 在测试机上必然失败（没有 NapCat，也不该真去开文件管理器），
-  // 但必须**回 JSON 而不是抛** —— 抛出去会让宿主那条请求挂死。
-  // 这里用 legacy 那份路由：它的 installDir 是不存在的目录，所以 reveal 不会真的启动进程。
-  const legacyReveal = capturedRoutes.find((r) => r.path === '/api/qq-bridge/napcat/reveal')?.handler
-  const legacyLaunch = capturedRoutes.find((r) => r.path === '/api/qq-bridge/napcat/launch')?.handler
-  for (const [label, handler] of [['reveal', legacyReveal], ['launch', legacyLaunch]]) {
-    const res = makeRes()
-    await handler(req('POST', { url: `/api/qq-bridge/napcat/${label}` }), res)
-    let body = null
-    try {
-      body = JSON.parse(res.out.body)
-    } catch {
-      body = null
-    }
-    check(
-      `POST /napcat/${label}：返回 JSON 且有 ok 字段（测试环境允许 ok:false）`,
-      typeof body?.ok === 'boolean',
-      `${res.out.status} ${String(res.out.body).slice(0, 120)}`,
-    )
-  }
 
   // ── 隔离数据目录：configure 必须写到 <安装目录>/qqdata/NapCat/config ──────
   // 启动时导出 NAPCAT_QQ_DATA_DIR，NapCat 之后只读隔离目录里的配置。
@@ -2549,7 +1730,6 @@ function sawSentText(s) {
     'utf8',
   )
 
-  const routesV = []
   const toolsV = []
   const handlersV = {}
   // 观测点：模型列表被枚举几次、多模态调用收到哪个 provider/model。
@@ -2599,47 +1779,33 @@ function sawSentText(s) {
       }
       return undefined
     },
-    webServer: { register: (route) => { routesV.push(route); return () => {} } },
   }
   ctxV.inject = (_deps, cb) => cb(ctxV)
-  // 起始设置：显式写死 `provider/model` —— 这条路径解析时**不枚举**模型列表。
-  writeFileSync(
-    join(dir, 'qq-bridge-settings.json'),
-    `${JSON.stringify({ version: 1, values: { visionModel: 'prov-a/explicit-a' } })}\n`,
-    'utf8',
-  )
-  apply(ctxV, {
+  // 0.2.x：设置只有一个来源 = 传给 apply 的 config。起始值显式写死 `provider/model`，
+  // 这条路径解析时**不枚举**模型列表。
+  const cfgV = {
     targetSessionId: 'session-vision',
     statePath: statePathV,
     debugTools: true,
     onebotUrl: '',
     wakeProbability: 0,
+    visionModel: 'prov-a/explicit-a',
     nicknames: ['244'],
     whitelist: ['test-user'],
     groupWhitelist: [],
     napcatInstallDir: join(dir, 'no-napcat'),
-  })
+  }
+  apply(ctxV, cfgV)
 
   const statusV = toolsV.find((t) => t.name === 'qq_bridge_status')
   const simV = toolsV.find((t) => t.name === 'qq_bridge_simulate')
-  const routeV = routesV.find((r) => r.path === '/api/qq-bridge/settings')
-  check('视觉模型：独立 ctx 挂上了状态工具与设置路由', !!statusV && !!simV && !!routeV)
+  check('视觉模型：独立 ctx 挂上了状态工具', !!statusV && !!simV)
 
-  // 用设置接口改值 —— 与真机上卡片的路径一致（写文件后调 applySettingChanges）。
-  // S1 之后 POST 必须声明 JSON 请求体，这里与卡片一样带上 content-type。
+  // 改设置 = 改传给 apply 的 config（0.2.x 唯一的设置来源），readSettings() 下次就读到新值。
+  // 返回值形状与旧的设置接口一致，别让下面那些 `set1.status === 200` 断言改成另一套写法。
   const setV = async (set) => {
-    const out = { status: 0, body: '' }
-    await routeV.handler(
-      {
-        method: 'POST',
-        url: '/api/qq-bridge/settings',
-        socket: { remoteAddress: '127.0.0.1' },
-        headers: { 'content-type': 'application/json' },
-        async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ set })) },
-      },
-      { writeHead: (s) => { out.status = s }, end: (b) => { out.body = String(b ?? '') } },
-    )
-    return out
+    Object.assign(cfgV, set)
+    return { status: 200, body: JSON.stringify({ ok: true }) }
   }
   const resolvedV = async () => JSON.parse(await statusV.execute({})).visionModel
 
@@ -2741,8 +1907,10 @@ function sawSentText(s) {
     await setV({ nicknames: ['244'] })
     const retried = await resolvedV()
     check(
-      '视觉模型：失败结果不留 → 改别的设置项也会重试并拿到补上的模型',
-      retried?.provider === 'prov-e' && retried?.model === 'smoke-vision-e' && listModelsCalls === beforeFail + 2,
+      // 0.2.x 没有 settings/updated 事件：改别的设置项不会再触发重试。
+      // 真实部署里改配置会让宿主重新 apply 这个 entry，那时缓存是全新的（自然重试）。
+      '视觉模型：改别的设置项不触发重试（0.2.x：改配置 = 宿主重新 apply）',
+      retried === '(没找到支持图片输入的模型)' && listModelsCalls === beforeFail + 1,
       JSON.stringify({ retried, listModelsCalls }),
     )
 
@@ -2805,7 +1973,6 @@ function sawSentText(s) {
     on: () => () => {},
     effect: () => {},
     get: () => undefined,
-    webServer: { register: () => () => {} },
   }
   ctxA.inject = (_deps, cb) => cb(ctxA)
   // `recentChatLimit` 与 `attachRecentChat` 走 `config`：readSettings() 每次都回落到它，
@@ -2985,131 +2152,6 @@ function sawSentText(s) {
   }
 }
 
-// ★ S2：用法说明的重挂判据是“提示词依赖的全部设置”的签名，不只是出站方式。
-//   正文是挂载那一刻的快照，里面内嵌了出站字数上限 —— 签名少一项就是同一类 bug：
-//   把上限从 1500 改成 300 却不重挂，常驻提示仍写 1500，模型写 600 字会被 too-long 丢掉。
-{
-  const dir = mkdtempSync(join(tmpdir(), 'qq-bridge-usage-'))
-  const statePathU = join(dir, 'state.json')
-  writeFileSync(statePathU, `${JSON.stringify({ buffer: [] })}\n`, 'utf8')
-
-  const toolsU = []
-  const sectionsU = [] // 每次挂载收到的提示词片段
-  const unmountedU = [] // 每次重挂前卸载掉的片段下标
-  const effectsU = []
-  const handlersU = {}
-  let resolvedU = {}
-
-  const spU = {
-    context: (section) => {
-      sectionsU.push(section)
-      const at = sectionsU.length - 1
-      return () => {
-        unmountedU.push(at)
-      }
-    },
-  }
-  const agentCtxU = {
-    get: (name) => (name === 'systemPrompt' ? spU : undefined),
-    effect: (fn) => fn(),
-  }
-  const agentU = { id: 'session-usage', status: 'idle', ctx: agentCtxU, followup: () => {} }
-  const ctxU = {
-    logger: { info() {}, warn() {} },
-    settings: {
-      register: (ns, schema, opts) => {
-        resolvedU = { ...(opts?.base ?? {}) }
-        return {}
-      },
-      get: () => resolvedU,
-    },
-    agents: {
-      get: (id) => (id === agentU.id ? agentU : undefined),
-      roots: () => [],
-      resume: async () => {
-        throw new Error('usage: no agent factory')
-      },
-    },
-    tools: { register: (def) => toolsU.push(def) },
-    on: (name, fn) => {
-      handlersU[name] = fn
-      return () => {}
-    },
-    effect: (fn) => {
-      const d = fn()
-      if (typeof d === 'function') effectsU.push(d)
-      return d
-    },
-    get: () => undefined,
-  }
-  ctxU.inject = (_deps, cb) => cb(ctxU)
-  ctxU.webServer = { register: () => () => {} }
-
-  try {
-    apply(ctxU, {
-      targetSessionId: agentU.id,
-      statePath: statePathU,
-      debugTools: true,
-      onebotUrl: '',
-      wakeProbability: 0,
-      nicknames: ['244'],
-      whitelist: ['u-user'],
-      groupWhitelist: [],
-      replyMaxChars: 1500,
-      napcatInstallDir: join(dir, 'no-napcat'),
-    })
-    const simU = toolsU.find((t) => t.name === 'qq_bridge_simulate')
-    check('S2：独立 ctx 挂上了模拟工具', !!simU)
-
-    // 唤醒一次 → ensureTargetAgent 命中活 agent → 挂上用法说明。
-    const woke = JSON.parse(await simU.execute({ text: '244 你好', userId: 'u-user', nickname: '群友' }))
-    check(
-      'S2：唤醒走通并挂上用法说明',
-      woke?.decision?.delivered === true && sectionsU.length === 1,
-      JSON.stringify({ delivered: woke?.decision?.delivered, sections: sectionsU.length }),
-    )
-    const textAt = (i) => String(sectionsU[i]?.text ?? '')
-    check('S2：挂载的提示词用当时的 replyMaxChars（1500）', textAt(0).includes('超过 1500 字'), textAt(0).slice(-60))
-    check('S2：挂载的提示词用当时的 replyMode（marker）', textAt(0).includes('[QQ] 与 [/QQ]'), textAt(0).slice(0, 80))
-
-    // 改一个提示词**不依赖**的设置 → 不重挂（否则改昵称也要白挂一次）。
-    resolvedU.nicknames = ['244', '小助手']
-    handlersU['settings/updated']?.('qq-bridge')
-    check('S2：改 nicknames（提示词不依赖）→ 不重挂', sectionsU.length === 1, String(sectionsU.length))
-    check('S2：不重挂时没有卸载过旧片段', unmountedU.length === 0, JSON.stringify(unmountedU))
-
-    // 改 replyMaxChars → 必须重挂，且新提示词里的上限跟着变。
-    resolvedU.replyMaxChars = 300
-    handlersU['settings/updated']?.('qq-bridge')
-    check(
-      'S2：改 replyMaxChars → 确实重挂（并卸掉旧片段）',
-      sectionsU.length === 2 && unmountedU.length === 1,
-      JSON.stringify({ sections: sectionsU.length, unmounted: unmountedU.length }),
-    )
-    check('S2：重挂后的提示词写的是新上限 300', textAt(1).includes('超过 300 字'), textAt(1).slice(-60))
-    check('S2：重挂后的提示词不再写旧上限 1500', !textAt(1).includes('超过 1500 字'), textAt(1).slice(-60))
-
-    // 改 replyMode → 同样重挂（原有行为不能退化）。
-    resolvedU.replyMode = 'tool'
-    handlersU['settings/updated']?.('qq-bridge')
-    check(
-      'S2：改 replyMode → 仍然重挂',
-      sectionsU.length === 3 && unmountedU.length === 2,
-      JSON.stringify({ sections: sectionsU.length, unmounted: unmountedU.length }),
-    )
-    check('S2：重挂后的提示词切到 tool 模式', textAt(2).includes('tool 模式'), textAt(2).slice(0, 80))
-  } finally {
-    for (const dispose of effectsU) {
-      try {
-        dispose()
-      } catch {
-        // 卸载顺序与用例结论无关，忽略。
-      }
-    }
-    rmSync(dir, { recursive: true, force: true })
-  }
-}
-
 // ★ S3：目标 agent 被卸载后，旧句柄必须验活再复用。
 //   命中死句柄时每次唤醒都投给已销毁的 agent，`resume` 永不再执行，
 //   台账逐条记 `wake-failed`，事后查不出句柄已死。
@@ -3153,7 +2195,6 @@ function sawSentText(s) {
     get: () => undefined,
   }
   ctxH.inject = (_deps, cb) => cb(ctxH)
-  ctxH.webServer = { register: () => () => {} }
 
   try {
     apply(ctxH, {
@@ -3280,6 +2321,160 @@ function sawSentText(s) {
     else resolvedSettings.whitelist = prevWhitelist
     fakeAgent = prevAgent
     fire('turn/end', { reason: { kind: 'completed' } })
+  }
+}
+
+// ★ 客户端半：座位选择 + 迁移 ——
+//   原版 DSH 挂在官方 keyed 座位 `plugins.bundle.config`（key = 包名）；
+//   装了 @linxin666/dsh-web-all 全家桶就用它的列表座位 `web-ui.plugin.item`。
+//   判据是 `webUiSettings` 服务（全家桶自己的契约），**不是**“官方座位在不在” ——
+//   官方座位在任何外部插件 apply 之前就已声明，探它永远为真。
+{
+  const bundlePath = fileURLToPath(new URL('./client/client.js', import.meta.url))
+  check('client/client.js 存在', existsSync(bundlePath))
+  const src = existsSync(bundlePath) ? readFileSync(bundlePath, 'utf8') : ''
+  check('bundle 仍用 __ModuleLoader__.load 包装', src.includes('window.__ModuleLoader__.load'))
+
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (value) => ({ current: value }),
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+  }
+
+  const sandbox = {
+    window: { __ModuleLoader__: { load: (def) => { sandbox.__def = def } } },
+    console,
+  }
+  sandbox.document = {
+    querySelector: () => ({}),
+    createElement: () => ({ dataset: {}, remove() {} }),
+    head: { appendChild() {} },
+  }
+  sandbox.window.document = sandbox.document
+  vm.runInNewContext(src, sandbox)
+  const def = sandbox.__def
+  check('bundle id = 包名', def?.id === 'dsh-qq-bridge', String(def?.id))
+  const clientMod = def?.factory((name) => (name === 'react' ? fakeReact : {}))
+  check('客户端半导出 apply', typeof clientMod?.apply === 'function')
+  check('客户端半 name = 包名', clientMod?.name === 'dsh-qq-bridge', String(clientMod?.name))
+  check(
+    '客户端半声明了 inject: [slots]（不声明取 ctx.slots 会直接抛错）',
+    Array.isArray(clientMod?.inject) && clientMod.inject.includes('slots'),
+    JSON.stringify(clientMod?.inject),
+  )
+
+  /** 造一个 client ctx：哪些座位存在、有没有全家桶服务、configForms 是否可用都可控。 */
+  function makeClientCtx({ seats = [], family = false, withForms = true } = {}) {
+    const regs = []
+    const disposers = []
+    const listeners = {}
+    const forms = {
+      get: () => ({
+        getSnapshot: () => ({ status: 'ready', value: {}, user: {}, writable: true, revision: 1 }),
+        subscribe: () => () => {},
+        set: async () => true,
+        unset: async () => true,
+      }),
+    }
+    const ctx = {
+      slots: {
+        spec: (name) => (seats.includes(name) ? { name, kind: 'list' } : undefined),
+        register: (opts, cell) => {
+          regs.push({ opts, cell })
+          const dispose = () => {
+            const at = regs.findIndex((r) => r.opts === opts)
+            if (at >= 0) regs.splice(at, 1)
+          }
+          disposers.push(dispose)
+          // 注册表会同步发出 slots/changed（真实实现也是如此），用于测迁移。
+          listeners['slots/changed']?.()
+          return dispose
+        },
+      },
+      get: (name) => {
+        if (name === 'configForms' && withForms) return forms
+        if (name === 'webUiSettings' && family) return { bind: () => ({}) }
+        return undefined
+      },
+      on: (name, cb) => {
+        listeners[name] = cb
+        return () => {}
+      },
+      effect: (fn) => {
+        fn()
+      },
+    }
+    return { ctx, regs, listeners, seats }
+  }
+
+  // ① 原版：只有官方 keyed 座位，没有全家桶服务
+  {
+    const { ctx, regs } = makeClientCtx({ seats: ['plugins.bundle.config'] })
+    clientMod.apply(ctx)
+    check('原版：注册到官方座位 plugins.bundle.config', regs.length === 1 && regs[0]?.opts?.name === 'plugins.bundle.config', JSON.stringify(regs.map((r) => r.opts?.name)))
+    check('官方座位用包名做 key（不是设置命名空间）', regs[0]?.opts?.key === 'dsh-qq-bridge', String(regs[0]?.opts?.key))
+    check('官方座位注册了渲染函数', typeof regs[0]?.cell === 'function')
+    check('不会同时挂到全家桶座位', !regs.some((r) => r.opts?.name === 'web-ui.plugin.item'))
+  }
+
+  // ② 全家桶：有 webUiSettings 服务 + 列表座位
+  {
+    const { ctx, regs } = makeClientCtx({ seats: ['plugins.bundle.config', 'web-ui.plugin.item'], family: true })
+    clientMod.apply(ctx)
+    check(
+      '全家桶：注册到 web-ui.plugin.item（视频座位），且只有一处',
+      regs.length === 1 && regs[0]?.opts?.name === 'web-ui.plugin.item',
+      JSON.stringify(regs.map((r) => r.opts?.name)),
+    )
+    check('全家桶座位用 id = 设置命名空间', regs[0]?.opts?.id === 'qq-bridge', String(regs[0]?.opts?.id))
+    check(
+      'tab 标签是「QQ 桥接」',
+      typeof regs[0]?.opts?.label === 'function' && regs[0].opts.label() === 'QQ 桥接',
+      String(regs[0]?.opts?.label?.()),
+    )
+  }
+
+  // ③ 座位还没声明：不注册，等 slots/changed
+  {
+    const { ctx, regs, listeners, seats } = makeClientCtx({ seats: [] })
+    clientMod.apply(ctx)
+    check('座位未声明时不注册（等 slots/changed）', regs.length === 0, JSON.stringify(regs.map((r) => r.opts?.name)))
+    // 之后官方座位出现 → 应当注册一次
+    seats.push('plugins.bundle.config')
+    const before = regs.length
+    listeners['slots/changed']?.()
+    check('官方座位出现后注册一次', regs.length === before + 1 && regs[regs.length - 1]?.opts?.name === 'plugins.bundle.config', JSON.stringify(regs.map((r) => r.opts?.name)))
+  }
+
+  // ④ 全家桶晚于本插件 apply：先落官方座位，全家桶服务出现后**迁移**过去（不双挂）
+  {
+    const { ctx, regs, listeners } = makeClientCtx({ seats: ['plugins.bundle.config', 'web-ui.plugin.item'] })
+    clientMod.apply(ctx)
+    check('迁移前：在官方座位', regs.length === 1 && regs[0]?.opts?.name === 'plugins.bundle.config')
+    // 全家桶加载：服务出现 → slots/changed
+    const origGet = ctx.get
+    ctx.get = (name) => (name === 'webUiSettings' ? { bind: () => ({}) } : origGet(name))
+    listeners['slots/changed']?.()
+    check(
+      '迁移后：只留在 web-ui.plugin.item（旧座位已释放）',
+      regs.length === 1 && regs[0]?.opts?.name === 'web-ui.plugin.item',
+      JSON.stringify(regs.map((r) => r.opts?.name)),
+    )
+  }
+
+  // ⑤ 没有 configForms：仍然注册（渲染说明页），但不抛错
+  {
+    const { ctx, regs } = makeClientCtx({ seats: ['plugins.bundle.config'], withForms: false })
+    let threw = null
+    try {
+      clientMod.apply(ctx)
+    } catch (error) {
+      threw = error
+    }
+    check('没有 configForms 时 apply 不抛错', threw === null, String(threw))
+    check('没有 configForms 时仍注册卡片（渲染说明而不是空白）', regs.length === 1, String(regs.length))
   }
 }
 

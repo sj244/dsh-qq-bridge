@@ -37,8 +37,8 @@ dsh plugin --profile web add github:sj244/dsh-qq-bridge
 - **图片可见**：图片先落盘缓存。唤醒时由多模态模型写成文字。文字填回图片原来的位置。
 - **表情包**：群友发的图可以登记成表情包，之后按情绪或哈希再发出去。登记过的图不再调用多模态模型。
   详见[表情包](#表情包)。
-- **有设置卡片**：昵称、白名单、概率、目标会话、出站方式、OneBot 地址、视觉模型等都在
-  `设置 → 插件 → 插件配置` 里修改，保存即生效。
+- **配置页随设置外壳走**：昵称、白名单、概率、目标会话、出站方式、OneBot 地址、视觉模型等都在设置里改，
+  保存即生效。原版 DSH 长在官方「插件」页的 tab 里，装了 `@linxin666/dsh-web-all` 全家桶则长在它的插件设置区。
 - **NapCat 自助托管**：插件可以按需下载、校验、解包、写配置、启停 NapCat。
 
 **不做的三件事**：
@@ -337,31 +337,25 @@ QQ 的“拍一拍”在 OneBot 里走的是 **notice 事件**，不是消息段
 
 ## 设置界面与全部设置项
 
-**设置 → 插件 → 插件配置** 里有一张 **QQ 桥接** 卡片（可折叠）。昵称、白名单、唤醒概率、目标会话、
-出站方式、OneBot 地址、视觉模型等都在这里修改，**保存即生效**（写入 `settings.yaml` 的用户层，不用重启）。
+**设置 → 插件 → 插件配置** 里有一张 **QQ 桥接** 配置页。昵称、白名单、唤醒概率、目标会话、
+出站方式、OneBot 地址、视觉模型等都在这里修改。
 
-> **DSH 0.2.0 上**：宿主不再给第三方插件可写的设置命名空间（DSH #677 的迁移未完成，生态里所有走这条路的
-> 插件都一样）。本插件因此**自己挂了一条只服务本机的设置接口**：`GET/POST /api/qq-bridge/settings`。
-> 值存 `$DSH_HOME/qq-bridge-settings.json`，优先级为 **设置文件 > composition config**。
-> 卡片照常可以使用；`cordis.patch.yml` 也仍然可以修改（改完重启生效，且会被上面的设置文件覆盖）。
-> 接口只接受本机请求（非 loopback 一律 403），且只写 schema 白名单里的键。
+这一页来自本插件的浏览器半，**同时适配两种设置外壳**：原版 DSH 里它长在官方「插件」页的 tab 中
+（插槽 `settings.plugins.tab`）；装了 `@linxin666/dsh-web-all` 全家桶时，官方插件页被它自己的设置页取代，
+本插件就长在它的插件设置区（插槽 `web-ui.plugin.item`）。两处各自用 `slots.inject` 注册，
+**谁的插槽存在谁生效** —— 不探测环境、也不改任何别的插件的行。
 
-卡片展开后还有 3 个操作按钮（0.1.5 与 0.2.0 上都有）：
+读写走客户端服务 `ctx.configForms`：用户改的值写进 profile 的 `cordis.patch.yml` 里这一条 entry 的
+`config`，宿主随即重新应用插件 —— 传输与常驻提示词随新值重建。也可以直接手改该文件的 `config`。
 
-- **打开 WebUI**：用系统默认浏览器打开 NapCat 的 WebUI。地址由 `webui.json` 里的
-  host / port / token 拼成，读取顺序为隔离数据目录、安装目录；没读到该文件时按钮禁用，
-  旁边显示“没读到 webui.json”。
-- **启动 NapCat**：与工具 `qq_bridge_napcat` 的 `launch` 是同一个动作。目录里有官方
-  `launcher-win10.bat` 时，插件自己提权起一个 `cmd.exe` 来跑该脚本，**可能弹出 UAC 窗口**。
-  NapCat 运行中时，按钮显示“已在运行”并禁用；外部手动启动的 NapCat 也算运行中。
-  卡片展开期间每 5 秒轮询一次状态，所以外部启动后按钮会自己变化。
-- **打开文件夹**：用系统文件管理器打开 NapCat 安装目录（Windows 用 `explorer.exe`，macOS 用 `open`，
-  Linux 用 `xdg-open`）。
+> 0.1.5 那一代宿主（`settings.register` / `settings.get` + `settings.yaml` 用户层）**不再支持**，
+> 安装时会被 `engines.dsh` 挡住。
+>
+> 0.2.x 起不再自己维护设置文件或本机 HTTP 接口：写入统一走宿主的 `configForms`（带修订号栅栏与校验）。
+> 早先那张“卡片背后的” `/api/qq-bridge/settings` 与 `/api/qq-bridge/napcat{,/launch,/reveal}` **已删除**；
+> NapCat 的打开 WebUI / 启动 / 打开文件夹改用 `qq_bridge_napcat` 工具（`action=status | launch | reveal`）。
 
-这 3 个按钮走本机接口 `GET /api/qq-bridge/napcat`、`POST /api/qq-bridge/napcat/launch`、
-`POST /api/qq-bridge/napcat/reveal`：非本机请求一律 403，请求进行中按钮禁用，token 只拼进 URL 不写日志。
-
-修改**出站方式**会立刻重挂注入给目标会话的用法说明：提示词正文按模式分叉，
+修改**出站方式**后，宿主重新应用插件时会按新值重挂注入给目标会话的用法说明：提示词正文按模式分叉，
 不重挂时模型会按本部署里已经不生效的做法回话。
 
 **目标会话是下拉选择**（按会话标题或项目名选择，不用记 `session-…` 那串 id）；选好后会同时显示该会话的真实 id。
@@ -394,23 +388,19 @@ QQ 的“拍一拍”在 OneBot 里走的是 **notice 事件**，不是消息段
 | `onebotPort` | `3001` | 写进 NapCat 配置并用来连的 WS 端口 |
 | `qqNumber` | `''` | 快速登录用 QQ 号（需先手动登录过一次） |
 
-这些值优先从设置界面 / `settings.yaml` 取，未设置时回落到 `cordis.patch.yml` 里的 composition base。
+这些值只有一个来源：**profile 的 `cordis.patch.yml` 里 `qq-bridge` 这一条 entry 的 `config`**
+（配置页里改的就是它）。未写的键回落到本插件 `cordis.patch.yml` 里的默认值。
 
-> 字段旁带 “·已覆盖” 时，该键在设置文件里有本机覆盖。点该字段旁的 “撤销覆盖” 可清掉这一项。
-> 该键随即回落到 composition config 的值，“·已覆盖” 标记消失。
+**配置页里改不动、或改了没生效**时，按顺序确认 3 件事：
 
-**看不到卡片**（或修改 `client/` 之后看不到变化）时，按顺序确认 4 件事：
+1. `index.js` 导出了 `Config`，且 `dsh.bundle.patch` 指向的 `cordis.patch.yml` 里这一条 entry 的 id 是 `qq-bridge`；
+2. DSH 版本 ≥ 0.2.0（本插件 v0.2.0 起只支持 0.2.x，`package.json` 的 `engines.dsh` 会挡住低于它的安装）；
+3. 改完配置后宿主是否真的重新应用了这个 entry —— `qq_bridge_status` 的 `settingsSource` 会显示 `config`，
+   传输状态与常驻提示词应当随之重建。
 
-1. `package.json` 里的 `dsh.client` 还在；
-2. **重启过 `dsh web`**。浏览器端的内容是启动时读盘并计算指纹的，修改后必须重启；
-3. **重启之后刷新过页面（F5）**。清单是页面加载时注入的，只重启服务器时，已经打开的页面手里还是旧清单；
-4. DSH 版本：**0.2.0 改了 2 处名字** —— 客户端设置服务 `settingsScope` → `webUiSettings`，
-   插件配置页的挂载点 `settings.plugin.item` → `settings.plugins.tab`（插件自身是一个 tab）。
-   本插件**2 个服务门、2 个 slot 各注册一次**，哪个存在哪个生效，所以 0.1.5-rc.3 与 0.2.0 都能显示卡片。
-
-> 卡片按 settings 命名空间派发，`client/client.js` 里的 key 必须逐字等于 `qq-bridge`。
-> 对不上不会报错，只是静默不显示（`test-smoke.mjs` 包含该一致性的断言）。
-
+> 不知道怎么启动 NapCat？设置里那张「QQ 桥接」卡片**底部有一行提示**：双击
+> `<NapCat 安装目录>\launcher-win10.bat`（默认在 `%USERPROFILE%\.dsh\napcat\NapCat.Shell`），
+> 首次要手机 QQ 扫码；也可以让 AI 用 `qq_bridge_napcat` 的 `action: "launch"` 拉起。
 ## 注入给目标会话的系统提示
 
 插件会给目标会话注入一段用法说明（`buildUsagePrompt()`，在 `index.js` 里导出，便于测试检查），分 6 节：
@@ -465,11 +455,12 @@ QQ 侧没有人能点击“同意”，因此：
 | `qq_bridge_transport` | `debugTools` | 查看连接状态（含 token 是否解析到），或 `action: 'reconnect'` 强制重连 |
 | `qq_bridge_simulate` | `debugTools` | 模拟一条入站消息走完整策略；`dryRun: true` 只看决策，不注入 |
 | `qq_bridge_send` | 始终 | 出站。`replyMode: 'tool'` 时该工具**就是唯一的出站方式**，因此不能藏在调试开关后面 |
+| `qq_bridge_send_file` | 始终 | 把一个**本机文件**发到 QQ（`upload_group_file` / `upload_private_file`，直接给绝对路径，不 base64）。与 `qq_bridge_send` 共用来源闸门；超过 100 MB 不发；成功进 outbox、失败进丢弃台账 |
 | `qq_bridge_sticker` | 始终 | 表情包：`list` / `save` / `send`。图片以 base64 出站，与 `qq_bridge_send` 共用来源闸门，见[表情包](#表情包) |
 | `qq_bridge_listen` | 始终 | 会话跟随窗口的开启与关闭。这是产品的使用方式，不是调试工具 |
 | `qq_bridge_napcat` | 始终 | NapCat 自助托管（下载 / 配置 / 启停） |
 
-`debugTools` 默认 `true`；关闭后只保留后 4 个。
+`debugTools` 默认 `true`；关闭后只保留后 5 个。
 
 ## 已知限制与环境要求
 
@@ -488,10 +479,10 @@ QQ 侧没有人能点击“同意”，因此：
 
 ## 测试
 
-4 个套件都是**零依赖**（测试自己造 zip、自己起一个最小 OneBot WS 服务器），共 **538 条断言**：
+4 个套件都是**零依赖**（测试自己造 zip、自己起一个最小 OneBot WS 服务器），共 **463 条断言**：
 
 ```powershell
-node test-smoke.mjs     # 策略分支 + 出站闸门 + 描述缓存命中 + 表情包工具 + 设置卡片字段（假 ctx，纯离线）
+node test-smoke.mjs     # 策略分支 + 出站闸门 + 描述缓存命中 + 表情包工具 + Config 字段完整性（假 ctx，纯离线）
 node test-onebot.mjs    # M2 端到端：内置最小 OneBot WS 服务器，验证收发全链路
 node test-napcat.mjs    # M5：ZIP 解包 / sha256 校验 / 发行包选择 / 配置写入 / 隔离数据目录
 node test-stickers.mjs  # 表情包登记表：哈希 / 读写 / 查找 / 原子写 / importSticker 复制文件
@@ -503,7 +494,7 @@ node test-stickers.mjs  # 表情包登记表：哈希 / 读写 / 查找 / 原子
 |---|---|
 | **M1** ✅ | 固定会话注入 / 显式 resume / 唤醒策略 / 出站采集 / 调试工具 |
 | **M2** ✅ | OneBot(NapCat) 传输：WS 入站 → `handleInbound()`；出站 → `send_group_msg` / `send_private_msg` |
-| **M3** ✅ | 设置界面：手写 `__ModuleLoader__` bundle 的“QQ 桥接”卡片（不依赖构建步骤） |
+| **M3** ✅ | 设置界面：v0.2.0 起由宿主按插件 `Config` 自动生成配置页（旧的手写卡片已删除） |
 | **M4** ✅ | 打成 DSH bundle，`dsh plugin add` 安装、重启、实测通过 |
 | **M5** ✅ | NapCat 自助托管（下载 / sha256 校验 / 解包 / 写配置 / 启停） |
 | **M6** ✅ | 真机联调补齐：出站标记闸门、上下文上限、图片缓存 + 多模态描述、会话跟随、用法注入系统提示 |
